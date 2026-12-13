@@ -20,6 +20,8 @@ import { Button } from "@/components/ui/button";
 export const SEP7_SCHEME = "web+stellar:";
 /** SEP-0007 caps the `msg` parameter at 300 characters. */
 export const SEP7_MAX_MESSAGE_LENGTH = 300;
+/** Stellar MEMO_TEXT values are limited to 28 UTF-8 bytes. */
+export const STELLAR_MAX_MEMO_TEXT_BYTES = 28;
 /** Stellar amounts carry at most 7 decimal places (1 stroop = 0.0000001). */
 export const STELLAR_AMOUNT_DECIMALS = 7;
 /** Largest representable amount: (2^63 - 1) stroops. */
@@ -45,6 +47,8 @@ export interface PaymentRequestDetails {
   assetIssuer?: string;
   /** 32-byte memo hash as 64 hex chars (e.g. the escrow routing `profile_hash`). */
   memoHashHex?: string;
+  /** Optional plain-text memo (MEMO_TEXT, max 28 UTF-8 bytes). Mutually exclusive with `memoHashHex`. */
+  memo?: string;
   /** Optional human-readable message shown by the wallet (max 300 chars). */
   message?: string;
   /** Network passphrase; omitted from the URI for the public network (SEP-0007 default). */
@@ -60,7 +64,7 @@ export interface TransactionRequestDetails {
 
 /** Trims and asserts a value is a valid Stellar destination account (G... or M...). */
 export function validateDestination(destination: string): string {
-  const value = (destination ?? "").trim();
+  const value = typeof destination === "string" ? destination.trim() : "";
   if (!value) {
     throw new Error("Destination address is required.");
   }
@@ -78,7 +82,7 @@ export function validateDestination(destination: string): string {
  * zero, more than 7 decimals, and values beyond the int64 stroop limit.
  */
 export function normalizeAmount(amount: string): string {
-  const value = (amount ?? "").trim();
+  const value = typeof amount === "string" ? amount.trim() : "";
   if (!/^\d+(\.\d+)?$/.test(value)) {
     throw new Error(`Invalid amount: "${amount}". Use a plain positive decimal such as 125.50.`);
   }
@@ -160,8 +164,36 @@ function validateAssetCodeOnly(assetCode?: string): { code?: string } {
   return { code };
 }
 
+function validateMemoText(memo?: string): string | undefined {
+  const value = typeof memo === "string" ? memo.trim() : "";
+  if (!value) return undefined;
+  const byteLength = new TextEncoder().encode(value).length;
+  if (byteLength > STELLAR_MAX_MEMO_TEXT_BYTES) {
+    throw new Error(`Memo text exceeds the Stellar limit of ${STELLAR_MAX_MEMO_TEXT_BYTES} UTF-8 bytes.`);
+  }
+  return value;
+}
+
+function resolveMemo(
+  memoHashHex?: string,
+  memo?: string
+): { value?: string; type?: "MEMO_HASH" | "MEMO_TEXT" } {
+  const trimmedHash = typeof memoHashHex === "string" ? memoHashHex.trim() : "";
+  const trimmedText = validateMemoText(memo);
+  if (trimmedHash && trimmedText) {
+    throw new Error("Specify either memoHashHex or memo, not both.");
+  }
+  if (trimmedHash) {
+    return { value: memoHashHexToBase64(trimmedHash), type: "MEMO_HASH" };
+  }
+  if (trimmedText) {
+    return { value: trimmedText, type: "MEMO_TEXT" };
+  }
+  return {};
+}
+
 function validateMessage(message?: string): string | undefined {
-  const value = message?.trim();
+  const value = typeof message === "string" ? message.trim() : "";
   if (!value) return undefined;
   if (value.length > SEP7_MAX_MESSAGE_LENGTH) {
     throw new Error(`Message exceeds the SEP-0007 limit of ${SEP7_MAX_MESSAGE_LENGTH} characters.`);
@@ -186,7 +218,7 @@ export function buildSep7PayUri(details: PaymentRequestDetails): string {
   const destination = validateDestination(details.destination);
   const amount = normalizeAmount(details.amount);
   const asset = validateAsset(details.assetCode, details.assetIssuer);
-  const memo = details.memoHashHex ? memoHashHexToBase64(details.memoHashHex) : undefined;
+  const resolvedMemo = resolveMemo(details.memoHashHex, details.memo);
   const msg = validateMessage(details.message);
 
   const query = encodeParams([
@@ -194,8 +226,8 @@ export function buildSep7PayUri(details: PaymentRequestDetails): string {
     ["amount", amount],
     ["asset_code", asset.code],
     ["asset_issuer", asset.issuer],
-    ["memo", memo],
-    ["memo_type", memo ? "MEMO_HASH" : undefined],
+    ["memo", resolvedMemo.value],
+    ["memo_type", resolvedMemo.type],
     ["msg", msg],
     ["network_passphrase", networkParam(details.networkPassphrase)],
   ]);
@@ -268,6 +300,7 @@ export type PaymentQrModel =
       amount: string;
       assetLabel: string;
       memoHashHex?: string;
+      memo?: string;
       operation: "pay" | "tx";
     }
   | { ok: false; error: string };
@@ -284,22 +317,24 @@ export interface PaymentQrInput extends PaymentRequestDetails {
  */
 export function buildPaymentQrModel(input: PaymentQrInput): PaymentQrModel {
   try {
-    const isTx = Boolean(input.xdr);
+    const trimmedXdr = typeof input.xdr === "string" ? input.xdr.trim() : "";
+    const isTx = Boolean(trimmedXdr);
     // In tx mode the destination/asset are display-only (the envelope is authoritative),
     // so an escrow contract address (C...) is allowed and the issuer is not required.
     const destination = isTx ? validateDisplayAddress(input.destination) : validateDestination(input.destination);
     const amount = normalizeAmount(input.amount);
     const asset = isTx ? validateAssetCodeOnly(input.assetCode) : validateAsset(input.assetCode, input.assetIssuer);
-    const memoHashHex = input.memoHashHex
-      ? input.memoHashHex.trim().replace(/^0x/i, "").toLowerCase()
+    const trimmedMemoHash = typeof input.memoHashHex === "string" ? input.memoHashHex.trim() : "";
+    const memoHashHex = trimmedMemoHash
+      ? trimmedMemoHash.replace(/^0x/i, "").toLowerCase()
       : undefined;
-    if (memoHashHex) memoHashHexToBase64(memoHashHex);
+    const resolvedMemo = resolveMemo(memoHashHex, input.memo);
 
     const operation = isTx ? "tx" : "pay";
     const uri =
       operation === "tx"
         ? buildSep7TxUri({
-            xdr: input.xdr as string,
+            xdr: trimmedXdr,
             message: input.message,
             networkPassphrase: input.networkPassphrase,
           })
@@ -320,6 +355,7 @@ export function buildPaymentQrModel(input: PaymentQrInput): PaymentQrModel {
       amount,
       assetLabel: asset.code ?? "XLM",
       memoHashHex,
+      memo: resolvedMemo.type === "MEMO_TEXT" ? resolvedMemo.value : undefined,
       operation,
     };
   } catch (err: unknown) {
@@ -381,11 +417,11 @@ const COPY_RESET_MS = 2000;
  * amount, destination and memo hash, with one-click copy for the address and URI.
  */
 export function PaymentQR({ size = 224, className = "", onCopy, ...input }: PaymentQRProps) {
-  const { destination, amount, assetCode, assetIssuer, memoHashHex, message, networkPassphrase, xdr } = input;
+  const { destination, amount, assetCode, assetIssuer, memoHashHex, memo, message, networkPassphrase, xdr } = input;
   const model = React.useMemo(
     () =>
-      buildPaymentQrModel({ destination, amount, assetCode, assetIssuer, memoHashHex, message, networkPassphrase, xdr }),
-    [destination, amount, assetCode, assetIssuer, memoHashHex, message, networkPassphrase, xdr]
+      buildPaymentQrModel({ destination, amount, assetCode, assetIssuer, memoHashHex, memo, message, networkPassphrase, xdr }),
+    [destination, amount, assetCode, assetIssuer, memoHashHex, memo, message, networkPassphrase, xdr]
   );
   const [copied, setCopied] = React.useState<"address" | "uri" | null>(null);
   const resetTimer = React.useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -466,6 +502,14 @@ export function PaymentQR({ size = 224, className = "", onCopy, ...input }: Paym
               <dt className="text-xs text-muted-foreground">Memo hash (MEMO_HASH)</dt>
               <dd className="font-mono text-xs text-foreground break-all" data-testid="payment-qr-memo">
                 {model.memoHashHex}
+              </dd>
+            </div>
+          )}
+          {model.memo && (
+            <div>
+              <dt className="text-xs text-muted-foreground">Memo (MEMO_TEXT)</dt>
+              <dd className="font-mono text-xs text-foreground break-all" data-testid="payment-qr-memo-text">
+                {model.memo}
               </dd>
             </div>
           )}

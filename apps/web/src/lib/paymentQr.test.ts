@@ -93,7 +93,28 @@ describe("normalizeAmount", () => {
   });
 
   test("rejects zero, negatives, exponents, and junk", () => {
-    for (const bad of ["0", "0.0000000", "-1", "1e5", "abc", "", "1.", ".5", "1,000", "Infinity"]) {
+    for (const bad of [
+      "0",
+      "0.0",
+      "0.0000000",
+      " 0 ",
+      "000",
+      "0.",
+      ".0",
+      "-0",
+      "-1",
+      "+10",
+      "1e5",
+      "abc",
+      "",
+      "   ",
+      "1.",
+      " 10. ",
+      ".5",
+      "1,000",
+      "Infinity",
+      "NaN",
+    ]) {
       assert.throws(() => normalizeAmount(bad), Error, `expected "${bad}" to be rejected`);
     }
   });
@@ -186,6 +207,44 @@ describe("buildSep7PayUri", () => {
     assert.doesNotThrow(() => buildSep7PayUri({ destination: DEST, amount: "1", message: "x".repeat(SEP7_MAX_MESSAGE_LENGTH) }));
     assert.throws(() => buildSep7PayUri({ destination: DEST, amount: "1", message: "x".repeat(SEP7_MAX_MESSAGE_LENGTH + 1) }), /300/);
   });
+
+  test("omits whitespace-only optional memoHashHex, memo, and message fields cleanly", () => {
+    const uri = buildSep7PayUri({
+      destination: `  ${DEST}  `,
+      amount: " 12.500 ",
+      memoHashHex: "   ",
+      memo: "  \t ",
+      message: "   ",
+    });
+    const { params } = parseSep7Uri(uri);
+    assert.strictEqual(params.destination, DEST);
+    assert.strictEqual(params.amount, "12.5");
+    assert.strictEqual(params.memo, undefined);
+    assert.strictEqual(params.memo_type, undefined);
+    assert.strictEqual(params.msg, undefined);
+  });
+
+  test("URL-encodes optional MEMO_TEXT safely and enforces the 28-byte UTF-8 limit", () => {
+    const uri = buildSep7PayUri({
+      destination: DEST,
+      amount: "5",
+      memo: "  Inv #42 & fee=5%+1  ",
+    });
+    const query = uri.split("?")[1];
+    assert.ok(!/[ +#]/.test(query.replace(/%[0-9A-F]{2}/g, "")), `unencoded reserved char in ${query}`);
+    const { params } = parseSep7Uri(uri);
+    assert.strictEqual(params.memo_type, "MEMO_TEXT");
+    assert.strictEqual(params.memo, "Inv #42 & fee=5%+1");
+
+    assert.throws(
+      () => buildSep7PayUri({ destination: DEST, amount: "5", memo: "a".repeat(29) }),
+      /28 UTF-8 bytes/
+    );
+    assert.throws(
+      () => buildSep7PayUri({ destination: DEST, amount: "5", memo: "ref", memoHashHex: MEMO_HEX }),
+      /not both/
+    );
+  });
 });
 
 describe("buildSep7TxUri", () => {
@@ -265,6 +324,28 @@ describe("buildPaymentQrModel", () => {
     if (!model.ok) assert.match(model.error, /Invalid destination/);
     const badMemo = buildPaymentQrModel({ destination: DEST, amount: "10", memoHashHex: "abc" });
     assert.strictEqual(badMemo.ok, false);
+  });
+
+  test("handles zero, empty, whitespace, and trailing-decimal amounts gracefully without throwing", () => {
+    for (const amount of ["", "   ", "0", "0.00", "0.", "10.", " 42. ", ".5"]) {
+      const model = buildPaymentQrModel({ destination: DEST, amount });
+      assert.strictEqual(model.ok, false, `expected amount "${amount}" to fail gracefully`);
+    }
+  });
+
+  test("ignores whitespace-only optional memoHashHex and xdr in pay mode", () => {
+    const model = buildPaymentQrModel({
+      destination: ` ${DEST} `,
+      amount: " 007.500 ",
+      memoHashHex: "   ",
+      xdr: "   ",
+    });
+    assert.ok(model.ok);
+    assert.strictEqual(model.operation, "pay");
+    assert.strictEqual(model.destination, DEST);
+    assert.strictEqual(model.amount, "7.5");
+    assert.strictEqual(model.memoHashHex, undefined);
+    assert.strictEqual(parseSep7Uri(model.uri).params.memo, undefined);
   });
 
   test("refuses payloads too large to scan", () => {
@@ -361,5 +442,49 @@ describe("<PaymentQR /> rendering", () => {
     assert.ok(html.includes("Unable to generate payment QR code"));
     assert.ok(!html.includes("<svg data-testid=\"payment-qr-svg\""));
     assert.ok(!html.includes("payment-qr-svg"));
+  });
+
+  test("refuses to render QR canvas for zero, empty, or trailing-decimal amounts and invalid G... addresses", () => {
+    const badCases = [
+      { destination: DEST, amount: "" },
+      { destination: DEST, amount: "   " },
+      { destination: DEST, amount: "0" },
+      { destination: DEST, amount: "10." },
+      { destination: "", amount: "10" },
+      { destination: "   ", amount: "10" },
+      { destination: "GNOTAVALIDSTELLARADDRESS12345", amount: "10" },
+      { destination: "CDLZFC3SYJYDZT7K67VZ75HPJVIEUVNIXF47ZG2FB2RMQQVU2HHGCYSC", amount: "10" },
+      { destination: `G${"A".repeat(55)}`, amount: "10" },
+    ];
+    for (const props of badCases) {
+      const html = renderToStaticMarkup(React.createElement(PaymentQR, props));
+      assert.ok(html.includes('data-testid="payment-qr-error"'), `expected error alert for ${JSON.stringify(props)}`);
+      assert.ok(!html.includes("payment-qr-svg"), `QR SVG must not render for ${JSON.stringify(props)}`);
+    }
+  });
+
+  test("renders MEMO_TEXT and produces a decodable QR SVG with safe URL encoding", () => {
+    const html = renderToStaticMarkup(
+      React.createElement(PaymentQR, {
+        destination: `  ${DEST}  `,
+        amount: " 42.500 ",
+        memo: "  Inv #42 & fee=5%  ",
+      })
+    );
+    assert.ok(html.includes('data-testid="payment-qr-memo-text"'));
+    assert.ok(html.includes("Inv #42 &amp; fee=5%"));
+    const model = buildPaymentQrModel({
+      destination: `  ${DEST}  `,
+      amount: " 42.500 ",
+      memo: "  Inv #42 & fee=5%  ",
+    });
+    assert.ok(model.ok);
+    assert.strictEqual(model.memo, "Inv #42 & fee=5%");
+    const svg = /<svg[\s\S]*?<\/svg>/.exec(html)![0];
+    const decoded = decodeQrSvg(svg);
+    assert.strictEqual(decoded, model.uri);
+    const parsed = parseSep7Uri(decoded!);
+    assert.strictEqual(parsed.params.memo, "Inv #42 & fee=5%");
+    assert.strictEqual(parsed.params.memo_type, "MEMO_TEXT");
   });
 });
