@@ -1,10 +1,14 @@
 import assert from "node:assert";
 import { describe, test } from "node:test";
+import * as React from "react";
+import { renderToStaticMarkup } from "react-dom/server";
 import {
   EscrowRow,
+  EscrowTable,
   filterEscrows,
   sortEscrows,
   paginateEscrows,
+  escapeCsvCell,
   escrowRowsToCsv,
   DEFAULT_FILTERS,
   DEFAULT_SORT,
@@ -175,6 +179,57 @@ describe("EscrowTable CSV export", () => {
   test("returns just the header for an empty list", () => {
     const csv = escrowRowsToCsv([]);
     assert.strictEqual(csv, "ID,Recipient,Token,Amount,Status,Created At");
+  });
+
+  test("escapes embedded quotes and CR/LF newlines per RFC-4180", () => {
+    assert.strictEqual(escapeCsvCell('Alpha "Beta"'), '"Alpha ""Beta"""');
+    assert.strictEqual(escapeCsvCell("line1\nline2"), '"line1\nline2"');
+    assert.strictEqual(escapeCsvCell("line1\r\nline2"), '"line1\r\nline2"');
+    assert.strictEqual(escapeCsvCell("line1\rline2"), '"line1\rline2"');
+  });
+
+  test("neutralizes formula-injection prefixes (=, +, -, @, tab, CR) safely", () => {
+    assert.strictEqual(escapeCsvCell("=CMD|' /C calc'!A0"), "'=CMD|' /C calc'!A0");
+    assert.strictEqual(escapeCsvCell("+SUM(A1:A2)"), "'+SUM(A1:A2)");
+    assert.strictEqual(escapeCsvCell("-1+1"), "'-1+1");
+    assert.strictEqual(escapeCsvCell("@SUM(1,2)"), "\"'@SUM(1,2)\"");
+    assert.strictEqual(escapeCsvCell("\t=1+1"), "'\t=1+1");
+    assert.strictEqual(escapeCsvCell("\r=1+1"), "\"'\r=1+1\"");
+    assert.strictEqual(
+      escapeCsvCell('=HYPERLINK("https://evil.example","Click, now")'),
+      "\"'=HYPERLINK(\"\"https://evil.example\"\",\"\"Click, now\"\")\""
+    );
+
+    const malicious: EscrowRow[] = [
+      { ...ROWS[0], id: "=1+1", recipient: '@SUM("A1",B1)', token: "+USDC" },
+    ];
+    const csv = escrowRowsToCsv(malicious);
+    const dataRow = csv.split("\n")[1];
+    assert.ok(dataRow.startsWith("'=1+1,"));
+    assert.ok(dataRow.includes("\"'@SUM(\"\"A1\"\",B1)\""));
+    assert.ok(dataRow.includes(",'+USDC,"));
+  });
+
+  test("exports filtered and sorted subsets cleanly", () => {
+    const filtered = filterEscrows(ROWS, { ...DEFAULT_FILTERS, status: "Funded" });
+    const sorted = sortEscrows(filtered, { field: "amount", dir: "asc" });
+    const lines = escrowRowsToCsv(sorted).split("\n");
+    assert.strictEqual(lines.length, 3);
+    assert.ok(lines[1].startsWith("E-001,"));
+    assert.ok(lines[2].startsWith("E-005,"));
+  });
+
+  test("renders Export CSV button alongside search input and disables when empty", () => {
+    const htmlWithRows = renderToStaticMarkup(React.createElement(EscrowTable, { data: ROWS }));
+    const searchIdx = htmlWithRows.indexOf('aria-label="Search escrows by ID, recipient, or token"');
+    const exportIdx = htmlWithRows.indexOf('data-testid="escrow-export-csv"');
+    assert.ok(searchIdx > -1 && exportIdx > searchIdx);
+    assert.ok(htmlWithRows.includes("Export CSV"));
+    assert.ok(!htmlWithRows.includes('data-testid="escrow-export-csv" disabled'));
+
+    const htmlEmpty = renderToStaticMarkup(React.createElement(EscrowTable, { data: [] }));
+    assert.ok(htmlEmpty.includes('data-testid="escrow-export-csv"'));
+    assert.match(htmlEmpty, /<button[^>]*disabled[^>]*data-testid="escrow-export-csv"|<button[^>]*data-testid="escrow-export-csv"[^>]*disabled/);
   });
 
   test("DEFAULT_FILTERS and DEFAULT_SORT have expected shape", () => {

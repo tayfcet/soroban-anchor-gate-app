@@ -98,17 +98,32 @@ export function paginateEscrows(rows: EscrowRow[], page: number, pageSize: numbe
   return rows.slice(start, start + pageSize);
 }
 
+const FORMULA_PREFIX_RE = /^[=+\-@\t\r]/;
+
+export function escapeCsvCell(value: string | number): string {
+  const raw = String(value ?? "");
+  const safe = FORMULA_PREFIX_RE.test(raw) ? `'${raw}` : raw;
+  const needsQuotes =
+    safe.includes(",") ||
+    safe.includes('"') ||
+    safe.includes("\n") ||
+    safe.includes("\r");
+  return needsQuotes ? `"${safe.replace(/"/g, '""')}"` : safe;
+}
+
 export function escrowRowsToCsv(rows: EscrowRow[]): string {
   const header = "ID,Recipient,Token,Amount,Status,Created At";
-  const escape = (value: string): string =>
-    value.includes(",") || value.includes('"') || value.includes("\n")
-      ? `"${value.replace(/"/g, '""')}"`
-      : value;
   const lines = [
     header,
-    ...rows.map(
-      (row) =>
-        `${escape(row.id)},${escape(row.recipient)},${escape(row.token)},${row.amount},${escape(row.status)},${escape(row.createdAt)}`
+    ...rows.map((row) =>
+      [
+        escapeCsvCell(row.id),
+        escapeCsvCell(row.recipient),
+        escapeCsvCell(row.token),
+        escapeCsvCell(row.amount),
+        escapeCsvCell(row.status),
+        escapeCsvCell(row.createdAt),
+      ].join(",")
     ),
   ];
   return lines.join("\n");
@@ -204,7 +219,7 @@ export function EscrowTable({ data = [], pageSize: initialPageSize = 10 }: Escro
               Search, filter, sort, paginate, and export escrow records.
             </CardDescription>
           </div>
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2">
             <Input
               type="text"
               placeholder="Escrow ID, recipient, or token..."
@@ -223,6 +238,18 @@ export function EscrowTable({ data = [], pageSize: initialPageSize = 10 }: Escro
               className="text-xs"
             >
               <X className="w-3 h-3 mr-1" aria-hidden="true" /> Clear
+            </Button>
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              onClick={handleExport}
+              disabled={sorted.length === 0}
+              aria-label={`Export ${sorted.length} filtered escrow record(s) to CSV`}
+              data-testid="escrow-export-csv"
+              className="text-xs"
+            >
+              <Download className="w-3 h-3 mr-1" aria-hidden="true" /> Export CSV
             </Button>
           </div>
         </div>
@@ -416,10 +443,6 @@ export function EscrowTable({ data = [], pageSize: initialPageSize = 10 }: Escro
               Next
             </button>
           </div>
-
-          <Button type="button" variant="outline" size="sm" onClick={handleExport} className="text-xs">
-            <Download className="w-3 h-3 mr-1" aria-hidden="true" /> Export CSV
-          </Button>
         </div>
       </CardContent>
     </Card>
