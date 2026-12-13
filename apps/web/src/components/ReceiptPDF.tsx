@@ -72,13 +72,39 @@ export function receiptFileName(transaction: ReceiptTransaction): string {
   return `soroban-anchor-receipt-${hash}.pdf`;
 }
 
-/** Wraps text into lines of at most `maxChars` characters. */
+export function isStellarAddress(value: string): boolean {
+  return /^[GCML][A-Z2-7]{55,}$/.test(value.trim());
+}
+
+export function truncateStellarAddress(value: string, head = 8, tail = 8): string {
+  const trimmed = value.trim();
+  if (trimmed.length <= head + tail + 3) return trimmed;
+  return `${trimmed.slice(0, head)}...${trimmed.slice(-tail)}`;
+}
+
+/** Wraps text into lines of at most `maxChars` characters, hard-breaking long tokens such as StrKey addresses. */
 export function wrapText(text: string, maxChars: number): string[] {
+  if (maxChars <= 0) return [];
   const words = text.split(/\s+/).filter(Boolean);
   const lines: string[] = [];
   let current = "";
 
   for (const word of words) {
+    if (word.length > maxChars) {
+      if (current) {
+        lines.push(current);
+        current = "";
+      }
+      for (let i = 0; i < word.length; i += maxChars) {
+        const slice = word.slice(i, i + maxChars);
+        if (slice.length === maxChars && i + maxChars < word.length) {
+          lines.push(slice);
+        } else {
+          current = slice;
+        }
+      }
+      continue;
+    }
     const candidate = current ? `${current} ${word}` : word;
     if (candidate.length <= maxChars) {
       current = candidate;
@@ -134,8 +160,8 @@ function receiptLines(transaction: ReceiptTransaction): PdfLine[] {
 
   for (const [label, value] of rows) {
     lines.push({ text: label.toUpperCase(), size: 8, bold: true, gapBefore: 12 });
-    for (const chunk of wrapText(value, 92)) {
-      lines.push({ text: chunk, size: 10, bold: false, gapBefore: 2 });
+    for (const chunk of wrapText(value, 72)) {
+      lines.push({ text: chunk, size: 9, bold: false, gapBefore: 2 });
     }
   }
 
@@ -245,9 +271,18 @@ export interface ReceiptPDFProps {
 
 export function ReceiptPDF({ transaction, className }: ReceiptPDFProps) {
   const missing = validateReceipt(transaction);
+  const rows: Array<[string, string]> = [
+    ["Transaction hash", transaction.transactionHash],
+    ["Settled at", formatReceiptTimestamp(transaction.timestamp)],
+    ["Payer", transaction.payer],
+    ["Beneficiary", transaction.beneficiary],
+    ["Anchor id", transaction.anchorId],
+    ["Amount", `${transaction.amount} ${transaction.token ?? "XLM"}`.trim()],
+    ...(transaction.escrowId ? ([["Escrow id", transaction.escrowId]] as Array<[string, string]>) : []),
+  ];
 
   return (
-    <Card className={className}>
+    <Card className={`escrow-record receipt-pdf w-full max-w-full overflow-hidden ${className ?? ""}`.trim()}>
       <CardHeader>
         <div className="flex items-center gap-2">
           <FileText className="w-4 h-4 text-primary" />
@@ -258,18 +293,17 @@ export function ReceiptPDF({ transaction, className }: ReceiptPDFProps) {
         </CardDescription>
       </CardHeader>
       <CardContent className="space-y-3">
-        <dl className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs font-mono">
-          {[
-            ["Transaction hash", transaction.transactionHash],
-            ["Settled at", formatReceiptTimestamp(transaction.timestamp)],
-            ["Payer", transaction.payer],
-            ["Beneficiary", transaction.beneficiary],
-            ["Anchor id", transaction.anchorId],
-            ["Amount", `${transaction.amount} ${transaction.token ?? "XLM"}`.trim()],
-          ].map(([label, value]) => (
-            <div key={label} className="rounded-xl border border-border p-3">
+        <dl className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs font-mono min-w-0">
+          {rows.map(([label, value]) => (
+            <div key={label} className="receipt-field min-w-0 rounded-xl border border-border p-3">
               <dt className="text-muted-foreground uppercase">{label}</dt>
-              <dd className="break-all">{value}</dd>
+              <dd
+                className="mt-1 font-mono break-all [overflow-wrap:anywhere] leading-snug"
+                title={value}
+                data-stellar-address={isStellarAddress(value) ? "true" : undefined}
+              >
+                {value}
+              </dd>
             </div>
           ))}
         </dl>

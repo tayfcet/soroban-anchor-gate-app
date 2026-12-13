@@ -1,11 +1,18 @@
 import assert from "node:assert";
 import { describe, test } from "node:test";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
+import * as React from "react";
+import { renderToStaticMarkup } from "react-dom/server";
 import {
   RECEIPT_BRAND,
   RECEIPT_DISCLAIMER,
+  ReceiptPDF,
   buildReceiptPdf,
   formatReceiptTimestamp,
+  isStellarAddress,
   receiptFileName,
+  truncateStellarAddress,
   validateReceipt,
   wrapText,
   type ReceiptTransaction,
@@ -146,10 +153,93 @@ describe("ReceiptPDF helpers", () => {
     assert.deepStrictEqual(wrapText("", 10), []);
   });
 
+  test("hard-breaks unbroken 56-character Stellar C... and G... addresses within maxChars", () => {
+    const contractAddr = "CDLZFC3SYJYDZT7K67VZ75HPJVIEUVNIXF47ZG2FB2RMQQVU2HHGCYSC";
+    const lines = wrapText(contractAddr, 20);
+    assert.ok(lines.length > 1);
+    assert.ok(lines.every((line) => line.length <= 20));
+    assert.strictEqual(lines.join(""), contractAddr);
+    assert.deepStrictEqual(wrapText("hello", 0), []);
+  });
+
+  test("identifies and truncates Stellar G... and C... addresses safely", () => {
+    const contractAddr = "CDLZFC3SYJYDZT7K67VZ75HPJVIEUVNIXF47ZG2FB2RMQQVU2HHGCYSC";
+    assert.strictEqual(isStellarAddress(MOCK.payer), true);
+    assert.strictEqual(isStellarAddress(contractAddr), true);
+    assert.strictEqual(isStellarAddress("anchor-ngn-001"), false);
+    assert.strictEqual(truncateStellarAddress(contractAddr), "CDLZFC3S...2HHGCYSC");
+    assert.strictEqual(truncateStellarAddress("short-id"), "short-id");
+  });
+
   test("formats timestamps as UTC strings", () => {
     assert.strictEqual(
       formatReceiptTimestamp(new Date("2026-01-02T03:04:05.678Z")),
       "2026-01-02 03:04:05 UTC"
     );
+  });
+});
+
+describe("ReceiptPDF long address overflow & print CSS guards", () => {
+  test("wraps unbroken 100-char identifiers in PDF text stream without corrupting xref", () => {
+    const contractAddr = "CDLZFC3SYJYDZT7K67VZ75HPJVIEUVNIXF47ZG2FB2RMQQVU2HHGCYSC";
+    const longId = "C".repeat(100);
+    const bytes = buildReceiptPdf({
+      ...MOCK,
+      payer: contractAddr,
+      beneficiary: MOCK.beneficiary,
+      escrowId: longId,
+    });
+    const text = pdfText(bytes);
+    assert.ok(text.startsWith("%PDF-1.4"));
+    assert.ok(text.includes(contractAddr));
+
+    const xrefStart = text.lastIndexOf("xref\n0 ");
+    const header = text.slice(xrefStart).split("\n");
+    assert.strictEqual(Number(header[1].split(" ")[1]), 8);
+
+    const streamBody = text.slice(text.indexOf("stream\n") + "stream\n".length, text.indexOf("endstream"));
+    const declared = Number(/\/Length (\d+)/.exec(text)?.[1]);
+    assert.strictEqual(declared, streamBody.length);
+
+    for (const match of streamBody.matchAll(/\(([^)]*)\) Tj/g)) {
+      if (!match[1].includes(" ")) {
+        assert.ok(match[1].length <= 72, `unwrapped PDF token exceeded 72 chars: ${match[1].length}`);
+      }
+    }
+  });
+
+  test("renders <ReceiptPDF /> with break-all, overflow-wrap, min-w-0, and Stellar address markers", () => {
+    const contractAddr = "CDLZFC3SYJYDZT7K67VZ75HPJVIEUVNIXF47ZG2FB2RMQQVU2HHGCYSC";
+    const html = renderToStaticMarkup(
+      React.createElement(ReceiptPDF, {
+        transaction: { ...MOCK, beneficiary: contractAddr, escrowId: contractAddr },
+      })
+    );
+    assert.ok(html.includes("receipt-pdf"));
+    assert.ok(html.includes("overflow-hidden"));
+    assert.ok(html.includes("min-w-0"));
+    assert.ok(html.includes("font-mono"));
+    assert.ok(html.includes("break-all"));
+    assert.ok(html.includes("[overflow-wrap:anywhere]"));
+    assert.ok(html.includes('data-stellar-address="true"'));
+    assert.ok(html.includes(contractAddr));
+    assert.ok(html.includes("Escrow id"));
+
+    const invalidHtml = renderToStaticMarkup(
+      React.createElement(ReceiptPDF, {
+        transaction: { ...MOCK, transactionHash: "" },
+      })
+    );
+    assert.ok(invalidHtml.includes("disabled"));
+  });
+
+  test("print.css enforces A4 boundaries and wrapping for long StrKey addresses", () => {
+    const css = readFileSync(join(process.cwd(), "src/app/escrow/[id]/print.css"), "utf-8");
+    assert.match(css, /@page\s*\{[^}]*size:\s*A4\s+portrait/s);
+    assert.match(css, /box-sizing:\s*border-box\s*!important/);
+    assert.match(css, /max-width:\s*170mm\s*!important/);
+    assert.match(css, /min-width:\s*0\s*!important/);
+    assert.match(css, /word-break:\s*break-all\s*!important/);
+    assert.match(css, /overflow-wrap:\s*anywhere\s*!important/);
   });
 });

@@ -30,8 +30,17 @@
     margin: 15mm 20mm;
   }
 
+  *,
+  *::before,
+  *::after {
+    box-sizing: border-box !important;
+  }
+
   html,
   body {
+    width: 100% !important;
+    max-width: 100% !important;
+    overflow-x: hidden !important;
     background: #ffffff !important;
     color: #000000 !important;
     font-size: 11pt !important;
@@ -69,6 +78,7 @@
 
   table {
     border-collapse: collapse !important;
+    table-layout: fixed !important;
     width: 100% !important;
   }
 
@@ -77,6 +87,8 @@
     padding: 6px 10px !important;
     text-align: left !important;
     color: #000000 !important;
+    word-break: break-word !important;
+    overflow-wrap: anywhere !important;
   }
 
   th {
@@ -109,11 +121,33 @@
   }
 
   /* Monospace for hashes, addresses, and identifiers */
-  code, pre, .font-mono {
+  code,
+  pre,
+  .font-mono,
+  dd,
+  [data-stellar-address] {
     font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace !important;
     font-size: 9pt !important;
     color: #000000 !important;
     word-break: break-all !important;
+    overflow-wrap: anywhere !important;
+    white-space: normal !important;
+    max-width: 100% !important;
+  }
+
+  /* Constrain ReceiptPDF grid and StrKey fields inside A4 printable width (210mm - 2*20mm = 170mm) */
+  .receipt-pdf,
+  .receipt-pdf dl,
+  .receipt-field {
+    width: 100% !important;
+    max-width: 170mm !important;
+    min-width: 0 !important;
+    overflow-wrap: anywhere !important;
+  }
+
+  .receipt-pdf dl {
+    display: grid !important;
+    grid-template-columns: repeat(2, minmax(0, 1fr)) !important;
   }
 
   /* Render hyperlinks with target URLs for auditability */
