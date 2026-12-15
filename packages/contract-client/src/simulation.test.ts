@@ -8,11 +8,13 @@ import {
   SorobanDataBuilder,
   Transaction,
   nativeToScVal,
+  xdr,
 } from "@stellar/stellar-sdk";
 import {
   CreateEscrowSimulationError,
   createClientConfig,
   EscrowGateClient,
+  extractSimulationFailureDetails,
   MAINNET,
   simulateCreateEscrow,
   STANDALONE,
@@ -511,5 +513,205 @@ describe("simulateCreateEscrow", () => {
     );
     assert.strictEqual(args.length, 6);
     assert.ok(operation);
+  });
+
+  test("preserves raw Soroban DiagnosticEvent objects, full host error, and failureDetails on simulation failure", async () => {
+    const input = params();
+    const xdrEvent = new xdr.DiagnosticEvent({
+      inSuccessfulContractCall: false,
+      event: new xdr.ContractEvent({
+        ext: xdr.ExtensionPoint.v0(),
+        contractId: new xdr.ContractId(StrKey.decodeContract(input.config.contractId)),
+        type: xdr.ContractEventType.diagnostic,
+        body: xdr.ContractEventBody.v0(
+          new xdr.ContractEventV0({
+            topics: [nativeToScVal("error", { type: "symbol" })],
+            data: xdr.ScVal.scvError(xdr.ScError.sceContract(11)),
+          })
+        ),
+      }),
+    });
+    const hostEvent = new xdr.DiagnosticEvent({
+      inSuccessfulContractCall: false,
+      event: new xdr.ContractEvent({
+        ext: xdr.ExtensionPoint.v0(),
+        contractId: null,
+        type: xdr.ContractEventType.diagnostic,
+        body: xdr.ContractEventBody.v0(
+          new xdr.ContractEventV0({
+            topics: [nativeToScVal("fn_call", { type: "symbol" })],
+            data: nativeToScVal("create_escrow"),
+          })
+        ),
+      }),
+    });
+
+    const longHostError =
+      "HostError: Error(Contract, #11)\n\nEvent log (newest first):\n" +
+      "   [Diagnostic Event] ".repeat(40);
+    const rawEvents = [xdrEvent, hostEvent];
+    const response = {
+      id: "simulation-test",
+      latestLedger: 987_654,
+      events: rawEvents,
+      _parsed: true,
+      error: longHostError,
+    };
+
+    await assert.rejects(
+      simulateCreateEscrow(input, options(mockServer(input, response))),
+      (caught: unknown) => {
+        assert.ok(caught instanceof CreateEscrowSimulationError);
+        assert.strictEqual(caught.kind, "simulation");
+        assert.strictEqual(caught.contractErrorCode, 11);
+        assert.strictEqual(caught.contractErrorName, "TokenNotWhitelisted");
+        assert.strictEqual(caught.hostError, longHostError);
+        assert.ok(caught.rpcMessage && caught.rpcMessage.length <= 600);
+        assert.strictEqual(caught.diagnosticEvents.length, 2);
+        assert.strictEqual(caught.diagnosticEvents[0], xdrEvent);
+        assert.strictEqual(caught.diagnosticEvents[1], hostEvent);
+        assert.strictEqual(caught.failureDetails.hostError, longHostError);
+        assert.strictEqual(caught.failureDetails.latestLedger, 987_654);
+        assert.deepStrictEqual(caught.failureDetails.diagnosticContractIds, [
+          input.config.contractId,
+        ]);
+        assert.deepStrictEqual(
+          caught.failureDetails.formattedDiagnosticEvents,
+          [xdrEvent.toXDR("base64"), hostEvent.toXDR("base64")]
+        );
+        return true;
+      }
+    );
+
+    // Mutating the caller's events array afterwards must not affect stored diagnostics.
+    rawEvents.pop();
+    assert.strictEqual(rawEvents.length, 1);
+  });
+
+  test("extracts contract error codes #25-#30 from diagnostic events even when error text omits code", async () => {
+    const input = params();
+    const xdrEvent = new xdr.DiagnosticEvent({
+      inSuccessfulContractCall: false,
+      event: new xdr.ContractEvent({
+        ext: xdr.ExtensionPoint.v0(),
+        contractId: new xdr.ContractId(StrKey.decodeContract(input.config.contractId)),
+        type: xdr.ContractEventType.diagnostic,
+        body: xdr.ContractEventBody.v0(
+          new xdr.ContractEventV0({
+            topics: [
+              nativeToScVal("error", { type: "symbol" }),
+              xdr.ScVal.scvError(xdr.ScError.sceContract(25)),
+            ],
+            data: nativeToScVal("volume limit exceeded"),
+          })
+        ),
+      }),
+    });
+    const base64Event = xdrEvent.toXDR("base64");
+    const response = {
+      id: "simulation-test",
+      latestLedger: 123,
+      events: [base64Event],
+      _parsed: true,
+      error: "HostError: transaction simulation trapped",
+    };
+
+    await assert.rejects(
+      simulateCreateEscrow(input, options(mockServer(input, response))),
+      (caught: unknown) => {
+        assert.ok(caught instanceof CreateEscrowSimulationError);
+        assert.strictEqual(caught.kind, "simulation");
+        assert.strictEqual(caught.contractErrorCode, 25);
+        assert.strictEqual(
+          caught.contractErrorName,
+          "HourlyVolumeLimitExceeded"
+        );
+        assert.deepStrictEqual(caught.diagnosticEvents, [base64Event]);
+        assert.strictEqual(
+          caught.failureDetails.hostError,
+          "HostError: transaction simulation trapped"
+        );
+        assert.match(caught.message, /HourlyVolumeLimitExceeded/);
+        return true;
+      }
+    );
+  });
+
+  test("preserves raw diagnostic events for nested contract and non-contract host errors", async () => {
+    const input = params();
+    const nestedTokenContract =
+      "CDLZFC3SYJYDZT7K67VZ75HPJVIEUVNIXF47ZG2FB2RMQQVU2HHGCYSC";
+    const nestedEvent = diagnosticEvent(nestedTokenContract);
+
+    await assert.rejects(
+      simulateCreateEscrow(
+        input,
+        options(
+          mockServer(input, {
+            id: "simulation-test",
+            latestLedger: 501,
+            events: [nestedEvent],
+            error: "HostError: Error(Contract, #11)",
+          })
+        )
+      ),
+      (caught: unknown) => {
+        assert.ok(caught instanceof CreateEscrowSimulationError);
+        assert.strictEqual(caught.contractErrorCode, 11);
+        assert.strictEqual(caught.contractErrorName, undefined);
+        assert.strictEqual(caught.diagnosticEvents.length, 1);
+        assert.strictEqual(caught.diagnosticEvents[0], nestedEvent);
+        assert.deepStrictEqual(caught.failureDetails.diagnosticContractIds, [
+          nestedTokenContract,
+        ]);
+        return true;
+      }
+    );
+
+    const wasmTrapEvent = diagnosticEvent(input.config.contractId);
+    await assert.rejects(
+      simulateCreateEscrow(
+        input,
+        options(
+          mockServer(input, {
+            id: "simulation-test",
+            latestLedger: 502,
+            events: [wasmTrapEvent],
+            error: "HostError: Error(WasmVm, InvalidAction)",
+          })
+        )
+      ),
+      (caught: unknown) => {
+        assert.ok(caught instanceof CreateEscrowSimulationError);
+        assert.strictEqual(caught.kind, "simulation");
+        assert.strictEqual(caught.contractErrorCode, undefined);
+        assert.strictEqual(
+          caught.hostError,
+          "HostError: Error(WasmVm, InvalidAction)"
+        );
+        assert.deepStrictEqual(caught.diagnosticEvents, [wasmTrapEvent]);
+        assert.strictEqual(caught.failureDetails.latestLedger, 502);
+        return true;
+      }
+    );
+  });
+
+  test("extractSimulationFailureDetails parses simulation responses standalone and handles empty events", () => {
+    const details = extractSimulationFailureDetails({
+      error: "HostError: error(contract, #27)",
+      events: [],
+      latestLedger: 42,
+    });
+    assert.strictEqual(details.contractErrorCode, 27);
+    assert.strictEqual(details.contractErrorName, "ReentrancyDetected");
+    assert.strictEqual(details.hostError, "HostError: error(contract, #27)");
+    assert.deepStrictEqual(details.diagnosticEvents, []);
+    assert.strictEqual(details.latestLedger, 42);
+    assert.ok(Object.isFrozen(details));
+    assert.ok(Object.isFrozen(details.diagnosticEvents));
+
+    const empty = extractSimulationFailureDetails({ error: "Generic host error" });
+    assert.deepStrictEqual(empty.diagnosticEvents, []);
+    assert.strictEqual(empty.contractErrorCode, undefined);
   });
 });

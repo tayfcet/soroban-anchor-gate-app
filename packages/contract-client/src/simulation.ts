@@ -15,6 +15,7 @@ import {
 } from "@stellar/stellar-sdk";
 import { EscrowGateClient, validateClientConfig } from "./index";
 import type { ClientConfig, EscrowCreateParams } from "./index";
+import { CONTRACT_ERROR_CATALOG, extractContractErrorCode } from "./errors";
 
 /**
  * Parameters for simulating `create_escrow`.
@@ -50,6 +51,30 @@ export type CreateEscrowSimulationErrorKind =
   | "invalid_response";
 
 /**
+ * Structured diagnostic details captured when Soroban transaction simulation fails.
+ */
+export interface SimulationFailureDetails {
+  /** Raw, untruncated host or RPC error text returned by simulation, when present. */
+  readonly hostError?: string;
+  /** Sanitized RPC or host error diagnostic suitable for logs and UI messages. */
+  readonly rpcMessage?: string;
+  /** Raw Soroban diagnostic events returned by simulation in original order. */
+  readonly diagnosticEvents: readonly unknown[];
+  /** Base64 XDR or readable summaries derived from `diagnosticEvents`, when available. */
+  readonly formattedDiagnosticEvents?: readonly string[];
+  /** Numeric contract error code extracted from the host error or diagnostic events. */
+  readonly contractErrorCode?: number;
+  /** Anchor Gate contract error name when confirmed to originate from the escrow contract. */
+  readonly contractErrorName?: string;
+  /** Contract IDs observed in `diagnosticEvents` in order of appearance. */
+  readonly diagnosticContractIds?: readonly string[];
+  /** Latest closed ledger reported on a failed simulation response, when present. */
+  readonly latestLedger?: number;
+  /** Structured JSON-RPC or transport error code, when exposed by the SDK. */
+  readonly rpcCode?: number | string;
+}
+
+/**
  * A simulation failure with a stable category and, when recognized, a
  * machine-readable escrow contract error code.
  */
@@ -69,6 +94,22 @@ export class CreateEscrowSimulationError extends Error {
   /** Structured JSON-RPC or transport code, when the SDK exposes one. */
   public readonly rpcCode?: number | string;
 
+  /** Raw host error text returned by Soroban RPC before truncation, when available. */
+  public readonly hostError?: string;
+
+  /** Raw Soroban diagnostic events returned on simulation failure. */
+  public readonly diagnosticEvents: readonly unknown[];
+
+  /** Structured failure details preserving raw diagnostic events and host error metadata. */
+  public readonly failureDetails: SimulationFailureDetails;
+
+  /**
+   * Creates a typed create-escrow simulation error.
+   *
+   * @param message - Human-readable, credential-redacted diagnostic message.
+   * @param kind - Stable failure category (`"invalid_input"`, `"rpc"`, `"simulation"`, or `"invalid_response"`).
+   * @param details - Optional structured failure metadata and raw Soroban diagnostic events.
+   */
   constructor(
     message: string,
     kind: CreateEscrowSimulationErrorKind,
@@ -77,6 +118,11 @@ export class CreateEscrowSimulationError extends Error {
       contractErrorName?: string;
       rpcMessage?: string;
       rpcCode?: number | string;
+      hostError?: string;
+      diagnosticEvents?: readonly unknown[];
+      formattedDiagnosticEvents?: readonly string[];
+      diagnosticContractIds?: readonly string[];
+      latestLedger?: number;
     } = {}
   ) {
     super(message);
@@ -86,6 +132,41 @@ export class CreateEscrowSimulationError extends Error {
     this.contractErrorName = details.contractErrorName;
     this.rpcMessage = details.rpcMessage;
     this.rpcCode = details.rpcCode;
+    this.hostError = details.hostError;
+    this.diagnosticEvents = Object.freeze(
+      details.diagnosticEvents ? [...details.diagnosticEvents] : []
+    );
+    this.failureDetails = Object.freeze({
+      ...(details.hostError === undefined ? {} : { hostError: details.hostError }),
+      ...(details.rpcMessage === undefined
+        ? {}
+        : { rpcMessage: details.rpcMessage }),
+      diagnosticEvents: this.diagnosticEvents,
+      ...(details.formattedDiagnosticEvents === undefined
+        ? {}
+        : {
+            formattedDiagnosticEvents: Object.freeze([
+              ...details.formattedDiagnosticEvents,
+            ]),
+          }),
+      ...(details.contractErrorCode === undefined
+        ? {}
+        : { contractErrorCode: details.contractErrorCode }),
+      ...(details.contractErrorName === undefined
+        ? {}
+        : { contractErrorName: details.contractErrorName }),
+      ...(details.diagnosticContractIds === undefined
+        ? {}
+        : {
+            diagnosticContractIds: Object.freeze([
+              ...details.diagnosticContractIds,
+            ]),
+          }),
+      ...(details.latestLedger === undefined
+        ? {}
+        : { latestLedger: details.latestLedger }),
+      ...(details.rpcCode === undefined ? {} : { rpcCode: details.rpcCode }),
+    });
   }
 }
 
@@ -222,8 +303,20 @@ const ESCROW_ERROR_DIAGNOSTICS: Record<
   },
 };
 
-const CONTRACT_ERROR_PATTERN = /\bError\(Contract,\s*#(\d+)\)/;
 const MAX_DIAGNOSTIC_LENGTH = 600;
+
+function lookupEscrowErrorDiagnostic(
+  code: number
+): { name: string; description: string } | undefined {
+  const local = ESCROW_ERROR_DIAGNOSTICS[code];
+  if (local) return local;
+  const catalogEntry = CONTRACT_ERROR_CATALOG[code];
+  if (!catalogEntry) return undefined;
+  return {
+    name: catalogEntry.name,
+    description: catalogEntry.description,
+  };
+}
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -317,63 +410,249 @@ function parseLatestLedger(value: unknown): number | undefined {
   return value;
 }
 
-function contractErrorCode(error: string): number | undefined {
-  const match = CONTRACT_ERROR_PATTERN.exec(error);
-  if (!match) return undefined;
-  const parsed = Number(match[1]);
-  return Number.isSafeInteger(parsed) ? parsed : undefined;
+function decodeDiagnosticEventIfString(
+  diagnostic: unknown
+): xdr.DiagnosticEvent | undefined {
+  if (typeof diagnostic !== "string" || diagnostic.trim() === "") {
+    return undefined;
+  }
+  try {
+    return xdr.DiagnosticEvent.fromXDR(diagnostic, "base64");
+  } catch {
+    return undefined;
+  }
 }
 
-function errorOriginIsEscrowContract(
-  events: unknown,
-  escrowContractId: string
-): boolean {
-  if (!Array.isArray(events)) return false;
-  const contractIds: string[] = [];
-  for (const diagnostic of events) {
-    if (!isRecord(diagnostic) || !isRecord(diagnostic.event)) continue;
-    const id = diagnostic.event.contractId;
-    if (!isRecord(id) || !(id.value instanceof Uint8Array) || id.value.length !== 32) {
-      continue;
-    }
+function encodeContractIdValue(id: unknown): string | undefined {
+  if (typeof id === "string" && StrKey.isValidContract(id)) {
+    return id;
+  }
+  if (id instanceof Uint8Array && id.length === 32) {
     try {
-      contractIds.push(StrKey.encodeContract(id.value));
+      return StrKey.encodeContract(id);
     } catch {
-      // Ignore malformed diagnostic event data; it cannot establish the error source.
+      return undefined;
     }
   }
-  return contractIds.length > 0 && contractIds.every((id) => id === escrowContractId);
+  if (isRecord(id) && id.value instanceof Uint8Array && id.value.length === 32) {
+    try {
+      return StrKey.encodeContract(id.value);
+    } catch {
+      return undefined;
+    }
+  }
+  return undefined;
+}
+
+function extractContractIdsFromEvents(events: readonly unknown[]): string[] {
+  const contractIds: string[] = [];
+  for (const rawDiagnostic of events) {
+    const diagnostic =
+      decodeDiagnosticEventIfString(rawDiagnostic) ?? rawDiagnostic;
+    if (!isRecord(diagnostic) || !isRecord(diagnostic.event)) continue;
+    const encoded = encodeContractIdValue(diagnostic.event.contractId);
+    if (encoded) {
+      contractIds.push(encoded);
+    }
+  }
+  return contractIds;
+}
+
+function formatDiagnosticEvent(diagnostic: unknown): string | undefined {
+  if (typeof diagnostic === "string") {
+    return diagnostic;
+  }
+  if (isRecord(diagnostic) && typeof diagnostic.toXDR === "function") {
+    try {
+      const encoded = (diagnostic as { toXDR: (format: string) => unknown }).toXDR(
+        "base64"
+      );
+      if (typeof encoded === "string") {
+        return encoded;
+      }
+    } catch {
+      // Fall back to safe structural serialization when partial mocks lack full XDR fields.
+    }
+  }
+  if (isRecord(diagnostic)) {
+    try {
+      return JSON.stringify(diagnostic, (_key, val) =>
+        val instanceof Uint8Array
+          ? `Uint8Array(${val.length})`
+          : typeof val === "bigint"
+            ? val.toString()
+            : val
+      );
+    } catch {
+      return String(diagnostic);
+    }
+  }
+  return diagnostic === undefined ? undefined : String(diagnostic);
+}
+
+function extractContractCodeFromScVal(value: unknown): number | undefined {
+  if (!isRecord(value)) return undefined;
+  if (value.type === "scvError") {
+    const scError = isRecord(value.error)
+      ? value.error
+      : isRecord(value.value)
+        ? value.value
+        : undefined;
+    if (
+      scError &&
+      scError.type === "sceContract" &&
+      typeof scError.contractCode === "number" &&
+      Number.isSafeInteger(scError.contractCode)
+    ) {
+      return scError.contractCode;
+    }
+  }
+  if (
+    value.type === "contract" &&
+    typeof value.code === "number" &&
+    Number.isSafeInteger(value.code)
+  ) {
+    return value.code;
+  }
+  return undefined;
+}
+
+function extractContractCodeFromEvents(
+  events: readonly unknown[]
+): number | undefined {
+  for (const rawDiagnostic of events) {
+    if (typeof rawDiagnostic === "string") {
+      const textCode = extractContractErrorCode(rawDiagnostic);
+      if (textCode !== undefined) return textCode;
+    }
+    const diagnostic =
+      decodeDiagnosticEventIfString(rawDiagnostic) ?? rawDiagnostic;
+    if (!isRecord(diagnostic)) continue;
+    if (isRecord(diagnostic.event) && isRecord(diagnostic.event.body)) {
+      const bodyValue = diagnostic.event.body.value;
+      if (isRecord(bodyValue)) {
+        const directCode = extractContractCodeFromScVal(bodyValue.data);
+        if (directCode !== undefined) return directCode;
+        if (Array.isArray(bodyValue.topics)) {
+          for (const topic of bodyValue.topics) {
+            const topicCode = extractContractCodeFromScVal(topic);
+            if (topicCode !== undefined) return topicCode;
+          }
+        }
+      }
+    }
+    const serialized = formatDiagnosticEvent(diagnostic);
+    if (serialized) {
+      const code = extractContractErrorCode(serialized);
+      if (code !== undefined) return code;
+    }
+  }
+  return undefined;
+}
+
+/**
+ * Extracts structured failure details, contract error codes, raw Soroban
+ * diagnostic events, and host error details from a failed simulation response.
+ *
+ * @param response - Raw or parsed simulation error response returned by Soroban RPC.
+ * @param escrowContractId - Optional Anchor Gate contract ID used to verify error origin.
+ * @returns Structured {@link SimulationFailureDetails} preserving raw diagnostic events.
+ */
+export function extractSimulationFailureDetails(
+  response: unknown,
+  escrowContractId?: string
+): SimulationFailureDetails {
+  const record = isRecord(response) ? response : {};
+  const hostError = typeof record.error === "string" ? record.error : undefined;
+  const rpcMessage =
+    hostError === undefined ? undefined : safeDiagnosticText(hostError);
+  const rawEvents = Array.isArray(record.events) ? [...record.events] : [];
+  const diagnosticEvents = Object.freeze(rawEvents);
+
+  const diagnosticContractIds = extractContractIdsFromEvents(rawEvents);
+  const formattedDiagnosticEvents = rawEvents
+    .map(formatDiagnosticEvent)
+    .filter((entry): entry is string => entry !== undefined);
+
+  const contractErrorCode =
+    (hostError !== undefined ? extractContractErrorCode(hostError) : undefined) ??
+    extractContractCodeFromEvents(rawEvents);
+
+  const known =
+    contractErrorCode === undefined
+      ? undefined
+      : lookupEscrowErrorDiagnostic(contractErrorCode);
+
+  const originConfirmed =
+    escrowContractId === undefined
+      ? true
+      : diagnosticContractIds.length > 0 &&
+        diagnosticContractIds.every((id) => id === escrowContractId);
+
+  const contractErrorName =
+    known && originConfirmed ? known.name : undefined;
+
+  const latestLedger =
+    typeof record.latestLedger === "number" &&
+    Number.isSafeInteger(record.latestLedger) &&
+    record.latestLedger >= 0
+      ? record.latestLedger
+      : undefined;
+
+  return Object.freeze({
+    ...(hostError === undefined ? {} : { hostError }),
+    ...(rpcMessage === undefined ? {} : { rpcMessage }),
+    diagnosticEvents,
+    ...(formattedDiagnosticEvents.length > 0
+      ? { formattedDiagnosticEvents: Object.freeze(formattedDiagnosticEvents) }
+      : {}),
+    ...(contractErrorCode === undefined ? {} : { contractErrorCode }),
+    ...(contractErrorName === undefined ? {} : { contractErrorName }),
+    ...(diagnosticContractIds.length > 0
+      ? { diagnosticContractIds: Object.freeze(diagnosticContractIds) }
+      : {}),
+    ...(latestLedger === undefined ? {} : { latestLedger }),
+  });
 }
 
 function simulationError(
-  error: string,
-  events: unknown,
+  rawResponse: Record<string, unknown>,
   escrowContractId: string
 ): CreateEscrowSimulationError {
-  const safeMessage = safeDiagnosticText(error);
-  const code = contractErrorCode(error);
+  const details = extractSimulationFailureDetails(rawResponse, escrowContractId);
+  const safeMessage = details.rpcMessage ?? "";
+  const code = details.contractErrorCode;
+  const baseDetails = {
+    rpcMessage: safeMessage,
+    hostError: details.hostError,
+    diagnosticEvents: details.diagnosticEvents,
+    formattedDiagnosticEvents: details.formattedDiagnosticEvents,
+    diagnosticContractIds: details.diagnosticContractIds,
+    latestLedger: details.latestLedger,
+  };
+
   if (code === undefined) {
     return new CreateEscrowSimulationError(
       `Escrow simulation failed: ${safeMessage || "the RPC returned no details"}`,
       "simulation",
-      { rpcMessage: safeMessage }
+      baseDetails
     );
   }
 
-  const known = ESCROW_ERROR_DIAGNOSTICS[code];
+  const known = lookupEscrowErrorDiagnostic(code);
   if (!known) {
     return new CreateEscrowSimulationError(
       `Escrow simulation failed with unknown contract error #${code}. ${safeMessage}`,
       "simulation",
-      { contractErrorCode: code, rpcMessage: safeMessage }
+      { ...baseDetails, contractErrorCode: code }
     );
   }
 
-  if (!errorOriginIsEscrowContract(events, escrowContractId)) {
+  if (details.contractErrorName === undefined) {
     return new CreateEscrowSimulationError(
       `Escrow simulation failed with contract error #${code}; RPC diagnostics did not confirm that the Anchor Gate contract raised it.`,
       "simulation",
-      { contractErrorCode: code, rpcMessage: safeMessage }
+      { ...baseDetails, contractErrorCode: code }
     );
   }
 
@@ -381,9 +660,9 @@ function simulationError(
     `Escrow simulation failed with contract error #${code} (${known.name}): ${known.description}`,
     "simulation",
     {
+      ...baseDetails,
       contractErrorCode: code,
       contractErrorName: known.name,
-      rpcMessage: safeMessage,
     }
   );
 }
@@ -552,7 +831,7 @@ export async function simulateCreateEscrow(
     if (typeof rawResponse.error !== "string") {
       throw invalidResponse("Simulation RPC returned a malformed error response.");
     }
-    throw simulationError(rawResponse.error, rawResponse.events, config.contractId);
+    throw simulationError(rawResponse, config.contractId);
   }
 
   validateResponseFields(rawResponse);
