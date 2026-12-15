@@ -1,6 +1,9 @@
 import assert from "node:assert";
 import { describe, test } from "node:test";
+import * as React from "react";
+import { renderToStaticMarkup } from "react-dom/server";
 import {
+  EscrowTable,
   EscrowRow,
   filterEscrows,
   sortEscrows,
@@ -182,5 +185,13 @@ describe("EscrowTable CSV export", () => {
     assert.strictEqual(DEFAULT_FILTERS.search, "");
     assert.strictEqual(DEFAULT_SORT.field, "date");
     assert.strictEqual(DEFAULT_SORT.dir, "desc");
+  });
+
+  test("renders Escrow Dashboard heading and links each escrow row to /escrow/[id]", () => {
+    const html = renderToStaticMarkup(React.createElement(EscrowTable, { data: ROWS }));
+    assert.match(html, /<h3[^>]*>Escrow Dashboard<\/h3>/);
+    for (const row of ROWS) {
+      assert.ok(html.includes(`href="/escrow/${row.id}"`), `expected link for ${row.id}`);
+    }
   });
 });

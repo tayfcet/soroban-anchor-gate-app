@@ -1057,6 +1057,15 @@ export default function HomePage() {
             </Card>
           </aside>
         </div>
+
+        {/* Filterable Escrow Dashboard Table */}
+        <section aria-label="Escrow Dashboard" className="mt-10 space-y-3">
+          <div className="flex items-center gap-2 text-xs font-semibold uppercase tracking-wider text-muted-foreground">
+            <Table className="w-4 h-4 text-primary" aria-hidden="true" />
+            <span>Escrow Ledger</span>
+          </div>
+          <EscrowTable data={SAMPLE_ESCROWS} />
+        </section>
       </main>
 
       {/* Footer */}
