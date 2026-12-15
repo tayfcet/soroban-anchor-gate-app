@@ -112,11 +112,17 @@ export function computeBackoffDelay(
   random: () => number = Math.random
 ): number {
   const { baseMs, maxMs, factor, jitter } = { ...DEFAULT_BACKOFF, ...options };
+  const safeBase = Number.isFinite(baseMs) ? Math.max(0, baseMs) : DEFAULT_BACKOFF.baseMs;
+  const safeMax = Number.isFinite(maxMs) ? Math.max(0, maxMs) : DEFAULT_BACKOFF.maxMs;
+  const safeFactor = Number.isFinite(factor) ? Math.max(1, factor) : DEFAULT_BACKOFF.factor;
+  const safeJitter = Number.isFinite(jitter) ? Math.min(Math.max(jitter, 0), 1) : DEFAULT_BACKOFF.jitter;
+  const rawRand = random();
+  const safeRand = Number.isFinite(rawRand) ? Math.min(Math.max(rawRand, 0), 1) : 0.5;
   const safeAttempt = Math.max(0, Math.floor(Number.isFinite(attempt) ? attempt : 0));
-  const exponential = Math.min(maxMs, baseMs * Math.pow(factor, safeAttempt));
-  const spread = exponential * Math.min(Math.max(jitter, 0), 1);
-  const jittered = exponential - spread + random() * spread * 2;
-  return Math.round(Math.min(maxMs, Math.max(0, jittered)));
+  const exponential = Math.min(safeMax, safeBase * Math.pow(safeFactor, safeAttempt));
+  const spread = exponential * safeJitter;
+  const jittered = exponential - spread + safeRand * spread * 2;
+  return Math.round(Math.min(safeMax, Math.max(0, jittered)));
 }
 
 function isEscrowUpdate(value: unknown): value is EscrowUpdate {
@@ -264,6 +270,10 @@ export class EscrowSocketClient {
     return this.attempt;
   }
 
+  get hasPendingReconnect(): boolean {
+    return this.retryHandle !== null;
+  }
+
   start(): void {
     if (!this.stopped) return;
     this.stopped = false;
@@ -340,7 +350,8 @@ export class EscrowSocketClient {
     socket.onerror = () => {
       if (this.socket !== socket) return;
       this.emit("error");
-      if (socket.readyState !== 1) {
+      if (socket.readyState !== WS_OPEN) {
+        socket.onopen = socket.onmessage = socket.onerror = socket.onclose = null;
         this.socket = null;
         this.scheduleReconnect();
       }
@@ -355,6 +366,7 @@ export class EscrowSocketClient {
 
   private scheduleReconnect(): void {
     if (this.stopped) return;
+    this.clearRetry();
     const { maxRetries } = this.opts;
     if (maxRetries !== undefined && this.attempt >= maxRetries) {
       this.stopped = true;
@@ -367,6 +379,7 @@ export class EscrowSocketClient {
     const schedule = this.opts.schedule ?? ((fn, ms) => setTimeout(fn, ms));
     this.retryHandle = schedule(() => {
       this.retryHandle = null;
+      if (this.stopped) return;
       this.connect();
     }, delayMs);
   }
@@ -383,6 +396,9 @@ export interface UseEscrowSocketOptions {
   maxRetries?: number;
   onUpdate?: (update: EscrowUpdate) => void;
   createSocket?: WebSocketFactory;
+  random?: () => number;
+  schedule?: (fn: () => void, ms: number) => unknown;
+  cancel?: (handle: unknown) => void;
 }
 
 export interface UseEscrowSocketResult {
@@ -402,7 +418,7 @@ export function useEscrowSocket(
   options: UseEscrowSocketOptions = {}
 ): UseEscrowSocketResult {
   const queryClient = useQueryClient(options.queryClient);
-  const { url, enabled = true, backoff, maxRetries, createSocket } = options;
+  const { url, enabled = true, backoff, maxRetries, createSocket, random, schedule, cancel } = options;
   const [state, setState] = React.useState<UseEscrowSocketResult>({
     status: "idle",
     lastUpdate: null,
@@ -433,6 +449,7 @@ export function useEscrowSocket(
   React.useEffect(() => {
     if (!id || !resolvedUrl || typeof window === "undefined") return;
 
+    let active = true;
     let client: EscrowSocketClient;
     try {
       client = new EscrowSocketClient({
@@ -441,12 +458,17 @@ export function useEscrowSocket(
         backoff: JSON.parse(backoffKey) as Partial<BackoffOptions>,
         maxRetries,
         createSocket,
+        random,
+        schedule,
+        cancel,
         onUpdate: (update) => {
+          if (!active) return;
           applyEscrowUpdateToCache(queryClient, update);
           setState((s) => ({ ...s, lastUpdate: update }));
           onUpdateRef.current?.(update);
         },
         onStatusChange: (status, info) => {
+          if (!active) return;
           setState((s) => ({
             ...s,
             status,
@@ -465,8 +487,11 @@ export function useEscrowSocket(
     }
 
     client.start();
-    return () => client.stop();
-  }, [id, resolvedUrl, backoffKey, maxRetries, createSocket, queryClient]);
+    return () => {
+      active = false;
+      client.stop();
+    };
+  }, [id, resolvedUrl, backoffKey, maxRetries, createSocket, random, schedule, cancel, queryClient]);
 
   if (!setup) return { ...state, status: "idle", error: null };
   if (setup.error !== null) return { ...state, status: "error", error: setup.error };

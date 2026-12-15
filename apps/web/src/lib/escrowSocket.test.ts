@@ -1,6 +1,9 @@
 import assert from "node:assert";
 import { describe, test, after } from "node:test";
 import type { AddressInfo } from "node:net";
+import * as React from "react";
+import { createRoot, type Root } from "react-dom/client";
+import { JSDOM } from "jsdom";
 import { WebSocketServer, type WebSocket as ServerSocket } from "ws";
 import { QueryClient } from "@tanstack/react-query";
 import {
@@ -15,11 +18,14 @@ import {
   mergeEscrowUpdate,
   parseRelayFrame,
   resolveRelayWsUrl,
+  useEscrowSocket,
   DEFAULT_BACKOFF,
   DEFAULT_RELAY_WS_URL,
   type EscrowCacheEntry,
   type EscrowSocketStatus,
   type EscrowUpdate,
+  type UseEscrowSocketOptions,
+  type UseEscrowSocketResult,
   type WebSocketLike,
 } from "../hooks/useEscrowSocket";
 
@@ -396,5 +402,204 @@ describe("EscrowSocketClient against a mock WebSocket server", () => {
     assert.strictEqual(await subscribed, "subscribe:escrow:7");
     await waitFor(() => statuses.includes("open"), 3000, "open status");
     client.stop();
+  });
+});
+
+async function withReactDom(
+  fn: (render: (element: React.ReactElement) => Promise<void>, unmount: () => Promise<void>) => Promise<void>
+): Promise<void> {
+  const dom = new JSDOM("<!DOCTYPE html><html><body><div id='root'></div></body></html>");
+  const { window } = dom;
+  const prevWindow = globalThis.window;
+  const prevDocument = globalThis.document;
+  const prevHTMLElement = globalThis.HTMLElement;
+  const prevElement = globalThis.Element;
+  const prevNode = globalThis.Node;
+  const prevActEnv = (globalThis as Record<string, unknown>).IS_REACT_ACT_ENVIRONMENT;
+
+  Object.assign(globalThis, {
+    window,
+    document: window.document,
+    HTMLElement: window.HTMLElement,
+    Element: window.Element,
+    Node: window.Node,
+    IS_REACT_ACT_ENVIRONMENT: true,
+  });
+
+  const container = window.document.getElementById("root")!;
+  let root: Root | null = createRoot(container);
+
+  const render = async (element: React.ReactElement) => {
+    await React.act(async () => {
+      root?.render(element);
+    });
+  };
+
+  const unmount = async () => {
+    if (!root) return;
+    const current = root;
+    root = null;
+    await React.act(async () => {
+      current.unmount();
+    });
+  };
+
+  try {
+    await fn(render, unmount);
+  } finally {
+    await unmount();
+    Object.assign(globalThis, {
+      window: prevWindow,
+      document: prevDocument,
+      HTMLElement: prevHTMLElement,
+      Element: prevElement,
+      Node: prevNode,
+      IS_REACT_ACT_ENVIRONMENT: prevActEnv,
+    });
+    dom.window.close();
+  }
+}
+
+describe("EscrowSocketClient reconnect timer & jitter edge cases", () => {
+  test("cancels pending reconnect timer on stop() and ignores orphaned timer callback", () => {
+    FakeSocket.instances = [];
+    const scheduled: Array<{ id: number; fn: () => void; ms: number }> = [];
+    const cancelled: number[] = [];
+    let nextHandle = 100;
+
+    const client = new EscrowSocketClient({
+      url: "ws://relay.test/ws",
+      escrowId: "42",
+      createSocket: (url) => new FakeSocket(url),
+      backoff: { baseMs: 1000, maxMs: 5000, factor: 2, jitter: 0.2 },
+      random: () => 0.75,
+      schedule: (fn, ms) => {
+        const id = ++nextHandle;
+        scheduled.push({ id, fn, ms });
+        return id;
+      },
+      cancel: (h) => cancelled.push(h as number),
+      onUpdate: () => undefined,
+    });
+
+    client.start();
+    FakeSocket.instances[0].serverDrop();
+    assert.strictEqual(scheduled.length, 1);
+    assert.strictEqual(scheduled[0].ms, 1100);
+    assert.strictEqual(client.hasPendingReconnect, true);
+
+    client.stop();
+    assert.deepStrictEqual(cancelled, [scheduled[0].id]);
+    assert.strictEqual(client.hasPendingReconnect, false);
+
+    // Even if a host timer fires late after stop(), it must not create a new socket
+    scheduled[0].fn();
+    assert.strictEqual(FakeSocket.instances.length, 1);
+  });
+
+  test("schedules only one reconnect when onerror is immediately followed by onclose", () => {
+    FakeSocket.instances = [];
+    const scheduled: Array<{ fn: () => void; ms: number }> = [];
+    const client = new EscrowSocketClient({
+      url: "ws://relay.test/ws",
+      escrowId: "42",
+      createSocket: (url) => new FakeSocket(url),
+      backoff: { baseMs: 200, maxMs: 1000, factor: 2, jitter: 0 },
+      schedule: (fn, ms) => {
+        scheduled.push({ fn, ms });
+        return scheduled.length;
+      },
+      cancel: () => undefined,
+      onUpdate: () => undefined,
+    });
+
+    client.start();
+    const sock = FakeSocket.instances[0];
+    sock.readyState = 3;
+    sock.onerror?.({});
+    sock.onclose?.({ code: 1006 });
+    assert.strictEqual(scheduled.length, 1);
+    client.stop();
+  });
+
+  test("clamps out-of-range random() and negative/NaN backoff inputs", () => {
+    assert.strictEqual(
+      computeBackoffDelay(0, { baseMs: 1000, maxMs: 1200, jitter: 0.5 }, () => -5),
+      500
+    );
+    assert.strictEqual(
+      computeBackoffDelay(0, { baseMs: 1000, maxMs: 1200, jitter: 0.5 }, () => 9),
+      1200
+    );
+    assert.strictEqual(
+      computeBackoffDelay(0, { baseMs: 1000, maxMs: 2000, jitter: 0.2 }, () => Number.NaN),
+      1000
+    );
+  });
+});
+
+describe("useEscrowSocket React lifecycle cleanup", () => {
+  test("cancels pending reconnect timers cleanly on component unmount and when disabled", async () => {
+    FakeSocket.instances = [];
+    const scheduled: Array<{ id: number; fn: () => void; ms: number }> = [];
+    const cancelled: number[] = [];
+    let handleSeq = 0;
+
+    const qc = new QueryClient();
+    let latest: UseEscrowSocketResult | null = null;
+    function Harness(props: { id: string; options: UseEscrowSocketOptions }) {
+      latest = useEscrowSocket(props.id, props.options);
+      return null;
+    }
+
+    const baseOpts: UseEscrowSocketOptions = {
+      url: "ws://relay.test/ws",
+      queryClient: qc,
+      enabled: true,
+      backoff: { baseMs: 500, factor: 2, maxMs: 8000, jitter: 0.2 },
+      random: () => 0.25,
+      createSocket: (url) => new FakeSocket(url),
+      schedule: (fn, ms) => {
+        const id = ++handleSeq;
+        scheduled.push({ id, fn, ms });
+        return id;
+      },
+      cancel: (h) => cancelled.push(h as number),
+    };
+
+    await withReactDom(async (render, unmount) => {
+      await render(React.createElement(Harness, { id: "42", options: baseOpts }));
+      assert.strictEqual(FakeSocket.instances.length, 1);
+
+      // Drop socket -> jittered reconnect scheduled (500 * (1 - 0.2 + 0.25*0.4) = 450ms)
+      await React.act(async () => {
+        FakeSocket.instances[0].serverDrop();
+      });
+      assert.strictEqual(scheduled.length, 1);
+      assert.strictEqual(scheduled[0].ms, 450);
+      assert.strictEqual(latest?.status, "reconnecting");
+
+      // Disabling pauses connection and cancels pending reconnect
+      await render(
+        React.createElement(Harness, { id: "42", options: { ...baseOpts, enabled: false } })
+      );
+      assert.deepStrictEqual(cancelled, [scheduled[0].id]);
+      assert.strictEqual(latest?.status, "idle");
+
+      // Re-enable, drop again, then unmount while reconnect timer is pending
+      await render(React.createElement(Harness, { id: "42", options: baseOpts }));
+      assert.strictEqual(FakeSocket.instances.length, 2);
+      await React.act(async () => {
+        FakeSocket.instances[1].serverDrop();
+      });
+      assert.strictEqual(scheduled.length, 2);
+
+      await unmount();
+      assert.deepStrictEqual(cancelled, [scheduled[0].id, scheduled[1].id]);
+
+      // Firing orphaned callback after unmount must not spawn sockets or touch state
+      scheduled[1].fn();
+      assert.strictEqual(FakeSocket.instances.length, 2);
+    });
   });
 });
