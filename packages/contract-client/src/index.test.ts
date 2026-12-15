@@ -6,6 +6,7 @@ import {
   EscrowError,
   computeProfileHash,
   disputeRecordToScVal,
+  escrowInitParamsToScVal,
   escrowToScVal,
   feeConfigToScVal,
   formatTokenAmount,
@@ -15,6 +16,7 @@ import {
   parseTokenAmount,
   scValToDisputeRecord,
   scValToEscrow,
+  scValToEscrowInitParams,
   scValToFeeConfig,
   toStroops,
   validateClientConfig,
@@ -1065,6 +1067,235 @@ describe("Soroban struct encoding (Escrow, FeeConfig, DisputeRecord)", () => {
           )
         ),
       /resolution_note could not be decoded as UTF-8 text/
+    );
+  });
+});
+
+describe("EscrowInitParams & createEscrowWithParams (#300)", () => {
+  const validContractId =
+    "CBIHLECKLMXYK6FPHSGGVYF6AHNFRHR3T5EIFIS3PFQDFKDQWNR25PHT";
+  const validConfig = {
+    contractId: validContractId,
+    rpcUrl: "https://soroban-testnet.stellar.org",
+    networkPassphrase: "Test SDF Network ; September 2015",
+  };
+  const payer = Keypair.random().publicKey();
+  const beneficiary = Keypair.random().publicKey();
+  const token = Keypair.random().publicKey();
+  const referrer = Keypair.random().publicKey();
+  const secondaryBeneficiary = Keypair.random().publicKey();
+  const profileHashHex =
+    "e0a9e37d5cb17ded767cf3b2c5a6b12b58403f1a92c909f8555f9c93e18d91e4";
+  const hashlockHex =
+    "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+  const I128_MAX = (1n << 127n) - 1n;
+  const U64_MAX = (1n << 64n) - 1n;
+
+  const expectedSortedKeys = [
+    "amount",
+    "beneficiary",
+    "cancellation_penalty_bps",
+    "committed_rate",
+    "hashlock",
+    "lock_duration",
+    "payer",
+    "profile_hash",
+    "referrer",
+    "secondary_beneficiary",
+    "token",
+  ];
+
+  test("minimal params serialize all 11 sorted keys with scvVoid optionals and default penalty 0", () => {
+    const minimal = {
+      payer,
+      beneficiary,
+      token,
+      amount: 10_000_000n,
+      profileHashHex,
+      lockDurationSeconds: 86_400n,
+    };
+
+    const scVal = escrowInitParamsToScVal(minimal);
+    assert.strictEqual(scVal.type, "scvMap");
+    if (scVal.type !== "scvMap" || !scVal.map) throw new Error("unexpected");
+    assert.deepStrictEqual(
+      scVal.map.map((entry) => scValToNative(entry.key)),
+      expectedSortedKeys
+    );
+
+    const fields = structFields(scVal);
+    assert.strictEqual(fields.get("cancellation_penalty_bps")!.type, "scvU32");
+    assert.strictEqual(scValToNative(fields.get("cancellation_penalty_bps")!), 0);
+    assert.strictEqual(fields.get("referrer")!.type, "scvVoid");
+    assert.strictEqual(fields.get("committed_rate")!.type, "scvVoid");
+    assert.strictEqual(fields.get("hashlock")!.type, "scvVoid");
+    assert.strictEqual(fields.get("secondary_beneficiary")!.type, "scvVoid");
+
+    assert.deepStrictEqual(scValToEscrowInitParams(scVal), {
+      ...minimal,
+      cancellationPenaltyBps: 0,
+      referrer: undefined,
+      committedRate: undefined,
+      hashlockHex: undefined,
+      secondaryBeneficiary: undefined,
+    });
+  });
+
+  test("full params round-trip through XDR and createEscrowWithParams operation", () => {
+    const full = {
+      payer,
+      beneficiary,
+      token,
+      amount: I128_MAX,
+      profileHashHex: profileHashHex.toUpperCase(),
+      lockDurationSeconds: U64_MAX,
+      cancellationPenaltyBps: 500,
+      referrer,
+      committedRate: 12_500_000n,
+      hashlockHex: hashlockHex.toUpperCase(),
+      secondaryBeneficiary,
+    };
+
+    const encoded = escrowInitParamsToScVal(full);
+    const xdrBase64 = encoded.toXDR("base64");
+    const reparsed = xdr.ScVal.fromXDR(xdrBase64, "base64");
+    const fields = structFields(reparsed);
+    assert.deepStrictEqual([...fields.keys()], expectedSortedKeys);
+
+    assert.strictEqual(fields.get("referrer")!.type, "scvAddress");
+    assert.strictEqual(fields.get("committed_rate")!.type, "scvI128");
+    assert.strictEqual(fields.get("hashlock")!.type, "scvBytes");
+    assert.strictEqual(fields.get("secondary_beneficiary")!.type, "scvAddress");
+
+    const decoded = scValToEscrowInitParams(reparsed);
+    assert.deepStrictEqual(decoded, {
+      ...full,
+      profileHashHex,
+      hashlockHex,
+    });
+
+    const client = new EscrowGateClient(validConfig);
+    const args = client.buildCreateEscrowWithParamsTx(full);
+    assert.strictEqual(args.length, 1);
+    assert.strictEqual(args[0].toXDR("base64"), xdrBase64);
+
+    const op = client.createEscrowWithParams(full);
+    assert.strictEqual(op.body.type, "invokeHostFunction");
+    if (op.body.type !== "invokeHostFunction") throw new Error("unexpected");
+    const hf = op.body.invokeHostFunctionOp.hostFunction;
+    if (hf.type !== "hostFunctionTypeInvokeContract") {
+      throw new Error("unexpected");
+    }
+    assert.strictEqual(
+      hf.invokeContract.functionName.toString(),
+      "create_escrow_with_params"
+    );
+    assert.strictEqual(hf.invokeContract.args.length, 1);
+    assert.strictEqual(
+      hf.invokeContract.args[0].toXDR("base64"),
+      xdrBase64
+    );
+  });
+
+  test("rejects invalid bounds, addresses, hashlock, and unsupported fields", () => {
+    const client = new EscrowGateClient(validConfig);
+    const base = {
+      payer,
+      beneficiary,
+      token,
+      amount: 1_000n,
+      profileHashHex,
+      lockDurationSeconds: 3_600n,
+    };
+
+    assert.throws(
+      () => client.createEscrowWithParams({ ...base, amount: 0n }),
+      /amount must be greater than zero/
+    );
+    assert.throws(
+      () => client.createEscrowWithParams({ ...base, amount: I128_MAX + 1n }),
+      /amount is out of range for i128/
+    );
+    assert.throws(
+      () => client.createEscrowWithParams({ ...base, lockDurationSeconds: 0n }),
+      /lockDurationSeconds must be greater than zero/
+    );
+    assert.throws(
+      () =>
+        client.createEscrowWithParams({
+          ...base,
+          lockDurationSeconds: U64_MAX + 1n,
+        }),
+      /lockDurationSeconds is out of range for u64/
+    );
+    assert.throws(
+      () =>
+        client.createEscrowWithParams({
+          ...base,
+          cancellationPenaltyBps: 10_001,
+        }),
+      /cancellationPenaltyBps must be between 0 and 10000/
+    );
+    assert.throws(
+      () =>
+        client.createEscrowWithParams({
+          ...base,
+          cancellationPenaltyBps: -1,
+        }),
+      /cancellationPenaltyBps must be between 0 and 10000/
+    );
+    assert.throws(
+      () =>
+        client.createEscrowWithParams({
+          ...base,
+          cancellationPenaltyBps: 1.5,
+        }),
+      /cancellationPenaltyBps must be an integer/
+    );
+    assert.throws(
+      () => client.createEscrowWithParams({ ...base, committedRate: 0n }),
+      /committedRate must be greater than zero/
+    );
+    assert.throws(
+      () => client.createEscrowWithParams({ ...base, committedRate: -5n }),
+      /committedRate must be greater than zero/
+    );
+    assert.throws(
+      () => client.createEscrowWithParams({ ...base, payer: "BAD_PAYER" }),
+      /payer must be a formatted Stellar address/
+    );
+    assert.throws(
+      () => client.createEscrowWithParams({ ...base, referrer: "BAD_REF" }),
+      /referrer must be a formatted Stellar address/
+    );
+    assert.throws(
+      () =>
+        client.createEscrowWithParams({
+          ...base,
+          secondaryBeneficiary: ` ${secondaryBeneficiary}`,
+        }),
+      /secondaryBeneficiary must be a formatted Stellar address/
+    );
+    assert.throws(
+      () => client.createEscrowWithParams({ ...base, hashlockHex: "abcd" }),
+      /hashlockHex must be exactly 32 bytes/
+    );
+    assert.throws(
+      () =>
+        client.createEscrowWithParams({
+          ...base,
+          unknownOpt: 123,
+        } as unknown as typeof base),
+      /unsupported field/
+    );
+
+    const encoded = escrowInitParamsToScVal(base);
+    assert.throws(
+      () =>
+        scValToEscrowInitParams(
+          withField(encoded, "committed_rate", nativeToScVal(0n, { type: "i128" }))
+        ),
+      /committed_rate must be greater than zero/
     );
   });
 });

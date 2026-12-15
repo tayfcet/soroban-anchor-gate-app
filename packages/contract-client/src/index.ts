@@ -26,6 +26,8 @@ import { createEscrowEventIterator } from "./events";
 import type { EscrowEvent, WatchEscrowOptions } from "./events";
 import { validateNetworkConfig, validateRpcUrl } from "./config";
 import type { NetworkName } from "./config";
+import { escrowInitParamsToScVal } from "./encoding";
+import type { EscrowInitParamsInput } from "./encoding";
 
 /**
  * Connection and network settings required by {@link EscrowGateClient}.
@@ -470,6 +472,39 @@ export class EscrowGateClient {
   }
 
   /**
+   * Builds arguments for the contract's `create_escrow_with_params` method.
+   *
+   * Encodes all 11 fields of `EscrowInitParams` (including optional referral,
+   * committed oracle rate, HTLC hashlock, and secondary beneficiary routing)
+   * using {@link escrowInitParamsToScVal}.
+   *
+   * @param params - Extended escrow initialization parameters.
+   * @returns Single-element `ScVal[]` containing `[params]` as a canonical
+   *   `scvMap`.
+   * @throws {Error} If any required or optional field fails validation.
+   */
+  public buildCreateEscrowWithParamsTx(
+    params: EscrowInitParamsInput
+  ): xdr.ScVal[] {
+    return [escrowInitParamsToScVal(params)];
+  }
+
+  /**
+   * Builds a Soroban contract invocation operation for
+   * `create_escrow_with_params`.
+   *
+   * @param params - Extended escrow initialization parameters.
+   * @returns An operation ready to be added to a `TransactionBuilder`.
+   * @throws {Error} If any parameter fails validation.
+   */
+  public createEscrowWithParams(params: EscrowInitParamsInput): xdr.Operation {
+    return this.buildOperation(
+      "create_escrow_with_params",
+      this.buildCreateEscrowWithParamsTx(params)
+    );
+  }
+
+  /**
    * Builds arguments for the contract's `release_to_anchor` method.
    *
    * @param params - Escrow identifier, authorized caller, and anchor
@@ -604,6 +639,7 @@ export class EscrowGateClient {
     method:
       | "init"
       | "create_escrow"
+      | "create_escrow_with_params"
       | "release_to_anchor"
       | "refund"
       | "resolve_dispute"

@@ -18,6 +18,9 @@
  * - {@link disputeRecordToScVal} / {@link scValToDisputeRecord} — dispute
  *   records (`escrow_id`, `raised_by`, `reason_hash`, shares, optional
  *   resolution metadata, and a `Vec<BytesN<32>>` of evidence hashes).
+ * - {@link escrowInitParamsToScVal} / {@link scValToEscrowInitParams} — full
+ *   escrow initialization parameters (`EscrowInitParams`) including optional
+ *   referral, committed rate, HTLC hashlock, and secondary beneficiary routing.
  *
  * Every encoder validates before it serializes:
  *
@@ -142,6 +145,39 @@ export interface DisputeRecord {
   resolvedAt?: bigint;
   /** Free-form resolution note (`Option<String>`). */
   resolutionNote?: string;
+}
+
+/**
+ * Input parameters for creating an escrow with extended terms through
+ * `create_escrow_with_params`.
+ *
+ * Mirrors the contract's `EscrowInitParams` struct (all 11 fields). Optional
+ * routing and HTLC fields default to `None` (`scvVoid` in XDR), and
+ * `cancellationPenaltyBps` defaults to `0`.
+ */
+export interface EscrowInitParamsInput {
+  /** Stellar account funding and owning the escrow. */
+  payer: string;
+  /** Primary beneficiary Stellar account that receives released funds. */
+  beneficiary: string;
+  /** Token contract address used for the escrow amount. */
+  token: string;
+  /** Positive escrow amount in the token's smallest unit (`i128`). */
+  amount: bigint;
+  /** SHA-256 commitment to the beneficiary profile, 64 hex characters (`BytesN<32>`). */
+  profileHashHex: string;
+  /** Positive lock duration in seconds (`u64`). */
+  lockDurationSeconds: bigint;
+  /** Optional cancellation penalty in basis points (`0..=10_000`); defaults to `0`. */
+  cancellationPenaltyBps?: number;
+  /** Optional referrer address eligible for a referral fee share (`Option<Address>`). */
+  referrer?: string;
+  /** Optional positive committed exchange rate enforced against the oracle (`Option<i128>`). */
+  committedRate?: bigint;
+  /** Optional 32-byte SHA-256 HTLC hashlock digest, 64 hex characters (`Option<BytesN<32>>`). */
+  hashlockHex?: string;
+  /** Optional fallback beneficiary address for `redirect_disbursement` (`Option<Address>`). */
+  secondaryBeneficiary?: string;
 }
 
 /**
@@ -901,5 +937,203 @@ export function scValToDisputeRecord(scVal: xdr.ScVal): DisputeRecord {
     evidenceHashesHex,
     resolvedAt,
     resolutionNote,
+  };
+}
+
+/**
+ * Validates that a signed `i128` value is strictly positive and returns its
+ * Soroban `ScVal` encoding.
+ *
+ * @param value - Candidate positive `bigint`.
+ * @param field - Field name used in error messages.
+ * @returns Encoded `scvI128` value.
+ * @throws {Error} If `value` is not a `bigint`, is `<= 0n`, or overflows `i128`.
+ */
+function toPositiveI128ScVal(value: unknown, field: string): xdr.ScVal {
+  const encoded = toWideIntScVal(value, "i128", field);
+  if ((value as bigint) <= 0n) {
+    throw new Error(`${field} must be greater than zero`);
+  }
+  return encoded;
+}
+
+/**
+ * Encodes an {@link EscrowInitParamsInput} as the contract's
+ * `EscrowInitParams` struct.
+ *
+ * Emits all 11 fields in canonical lexicographic symbol-key order, encoding
+ * omitted optional fields as `scvVoid` (`Option::None`).
+ *
+ * @param params - Escrow initialization parameters to validate and encode.
+ * @returns The canonical 11-key `scvMap`.
+ * @throws {Error} If any address, positive amount/duration, basis points,
+ *   32-byte hash, or optional committed rate is invalid, or if unsupported
+ *   fields are provided.
+ */
+export function escrowInitParamsToScVal(
+  params: EscrowInitParamsInput
+): xdr.ScVal {
+  const label = "EscrowInitParams";
+  assertRecord(params, label);
+  assertKnownFields(
+    params,
+    [
+      "payer",
+      "beneficiary",
+      "token",
+      "amount",
+      "profileHashHex",
+      "lockDurationSeconds",
+      "cancellationPenaltyBps",
+      "referrer",
+      "committedRate",
+      "hashlockHex",
+      "secondaryBeneficiary",
+    ],
+    label
+  );
+
+  const lockDurationScVal = toWideIntScVal(
+    params.lockDurationSeconds,
+    "u64",
+    "lockDurationSeconds"
+  );
+  if (params.lockDurationSeconds <= 0n) {
+    throw new Error("lockDurationSeconds must be greater than zero");
+  }
+
+  const penaltyBps = params.cancellationPenaltyBps ?? 0;
+
+  return structToScVal([
+    ["payer", toAddressScVal(params.payer, "payer")],
+    ["beneficiary", toAddressScVal(params.beneficiary, "beneficiary")],
+    ["token", toAddressScVal(params.token, "token")],
+    ["amount", toPositiveI128ScVal(params.amount, "amount")],
+    ["profile_hash", toBytesN32ScVal(params.profileHashHex, "profileHashHex")],
+    ["lock_duration", lockDurationScVal],
+    [
+      "cancellation_penalty_bps",
+      toU32ScVal(penaltyBps, "cancellationPenaltyBps", BPS_DENOMINATOR),
+    ],
+    [
+      "referrer",
+      optionalToScVal(params.referrer, () =>
+        toAddressScVal(params.referrer, "referrer")
+      ),
+    ],
+    [
+      "committed_rate",
+      optionalToScVal(params.committedRate, () =>
+        toPositiveI128ScVal(params.committedRate, "committedRate")
+      ),
+    ],
+    [
+      "hashlock",
+      optionalToScVal(params.hashlockHex, () =>
+        toBytesN32ScVal(params.hashlockHex, "hashlockHex")
+      ),
+    ],
+    [
+      "secondary_beneficiary",
+      optionalToScVal(params.secondaryBeneficiary, () =>
+        toAddressScVal(params.secondaryBeneficiary, "secondaryBeneficiary")
+      ),
+    ],
+  ]);
+}
+
+/**
+ * Decodes the contract's `EscrowInitParams` struct into an
+ * {@link EscrowInitParamsInput}.
+ *
+ * @param scVal - Soroban struct `ScVal` representing `EscrowInitParams`.
+ * @returns The validated initialization parameters, mapping `scvVoid` optionals
+ *   to `undefined`.
+ * @throws {Error} If the `ScVal` is not a struct, misses required fields, or
+ *   contains out-of-range or malformed field values.
+ */
+export function scValToEscrowInitParams(
+  scVal: xdr.ScVal
+): EscrowInitParamsInput {
+  const label = "EscrowInitParams";
+  const fields = structFields(scVal, label);
+
+  const amount = wideIntFromScVal(
+    requireField(fields, "amount", label),
+    "i128",
+    "amount"
+  );
+  if (amount <= 0n) {
+    throw new Error("amount must be greater than zero");
+  }
+
+  const cancellationPenaltyBps = u32FromScVal(
+    requireField(fields, "cancellation_penalty_bps", label),
+    "cancellation_penalty_bps"
+  );
+  if (cancellationPenaltyBps > BPS_DENOMINATOR) {
+    throw new Error(
+      `cancellation_penalty_bps must be between 0 and ${BPS_DENOMINATOR} (got ${cancellationPenaltyBps})`
+    );
+  }
+
+  const referrerVal = optionalField(fields, "referrer");
+  const referrer =
+    referrerVal === undefined
+      ? undefined
+      : optionalFromScVal(referrerVal, (present) =>
+          addressFromScVal(present, "referrer")
+        );
+
+  const committedRateVal = optionalField(fields, "committed_rate");
+  const committedRate =
+    committedRateVal === undefined
+      ? undefined
+      : optionalFromScVal(committedRateVal, (present) => {
+          const rate = wideIntFromScVal(present, "i128", "committed_rate");
+          if (rate <= 0n) {
+            throw new Error("committed_rate must be greater than zero");
+          }
+          return rate;
+        });
+
+  const hashlockVal = optionalField(fields, "hashlock");
+  const hashlockHex =
+    hashlockVal === undefined
+      ? undefined
+      : optionalFromScVal(hashlockVal, (present) =>
+          bytesN32FromScVal(present, "hashlock")
+        );
+
+  const secondaryVal = optionalField(fields, "secondary_beneficiary");
+  const secondaryBeneficiary =
+    secondaryVal === undefined
+      ? undefined
+      : optionalFromScVal(secondaryVal, (present) =>
+          addressFromScVal(present, "secondary_beneficiary")
+        );
+
+  return {
+    payer: addressFromScVal(requireField(fields, "payer", label), "payer"),
+    beneficiary: addressFromScVal(
+      requireField(fields, "beneficiary", label),
+      "beneficiary"
+    ),
+    token: addressFromScVal(requireField(fields, "token", label), "token"),
+    amount,
+    profileHashHex: bytesN32FromScVal(
+      requireField(fields, "profile_hash", label),
+      "profile_hash"
+    ),
+    lockDurationSeconds: wideIntFromScVal(
+      requireField(fields, "lock_duration", label),
+      "u64",
+      "lock_duration"
+    ),
+    cancellationPenaltyBps,
+    referrer,
+    committedRate,
+    hashlockHex,
+    secondaryBeneficiary,
   };
 }
