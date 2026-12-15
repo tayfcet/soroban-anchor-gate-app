@@ -170,6 +170,28 @@ export interface EscrowRecordView {
 }
 
 /**
+ * Exact integer breakdown returned by {@link computeSplit}.
+ */
+export interface SplitAllocation {
+  /** Total escrowed amount being split, in stroops. */
+  totalAmount: bigint;
+  /** Share awarded to the payer, in basis points out of 10,000. */
+  payerBps: number;
+  /** Share awarded to the beneficiary, in basis points out of 10,000. */
+  beneficiaryBps: number;
+  /** Protocol fee rate applied to the beneficiary share, in basis points (`0..=1_000`). */
+  feeBps: number;
+  /** Gross amount awarded to the payer, in stroops. */
+  payerAmount: bigint;
+  /** Gross amount awarded to the beneficiary before protocol fees, in stroops. */
+  beneficiaryAmount: bigint;
+  /** Protocol fee deducted from the beneficiary share, in stroops. */
+  feeAmount: bigint;
+  /** Net amount received by the beneficiary after protocol fees, in stroops. */
+  netBeneficiaryAmount: bigint;
+}
+
+/**
  * Validates the connection settings for an {@link EscrowGateClient}.
  *
  * @param config - Client configuration to validate.
@@ -302,6 +324,80 @@ export function formatTokenAmount(
   const integerPart = str.slice(0, str.length - decimals);
   const fractionalPart = str.slice(str.length - decimals).replace(/0+$/, "");
   return fractionalPart ? `${integerPart}.${fractionalPart}` : integerPart;
+}
+
+const BPS_DIVISOR = 10_000n;
+const MAX_SPLIT_BPS = 10_000;
+const MAX_PROTOCOL_FEE_BPS = 1_000;
+
+/**
+ * Computes exact integer dispute/settlement split amounts matching the
+ * contract's `resolve_dispute` floor division arithmetic.
+ *
+ * The payer receives `floor(totalAmount * payerBps / 10_000)` and the
+ * beneficiary receives the exact remainder (`totalAmount - payerAmount`), so
+ * odd stroops are never lost. Protocol fees are waived explicitly on zero fee
+ * (`feeBps === 0`), full refund (`payerBps === 10_000`), or zero beneficiary
+ * share.
+ *
+ * @param totalAmount - Non-negative escrow amount in stroops.
+ * @param payerBps - Share awarded to the payer, integer in `0..=10_000`.
+ * @param feeBps - Optional protocol fee rate on the beneficiary share, integer
+ *   in `0..=1_000`. Defaults to `0`.
+ * @returns Exact integer allocation whose parts sum to `totalAmount`.
+ * @throws {TypeError} If `totalAmount` is not a `bigint` or basis points are not numbers.
+ * @throws {RangeError} If `totalAmount` is negative or basis points are out of range or non-integer.
+ */
+export function computeSplit(
+  totalAmount: bigint,
+  payerBps: number,
+  feeBps: number = 0
+): SplitAllocation {
+  if (typeof totalAmount !== "bigint") {
+    throw new TypeError("totalAmount must be a bigint");
+  }
+  if (totalAmount < 0n) {
+    throw new RangeError("totalAmount cannot be negative");
+  }
+  if (typeof payerBps !== "number") {
+    throw new TypeError("payerBps must be a number");
+  }
+  if (!Number.isInteger(payerBps) || payerBps < 0 || payerBps > MAX_SPLIT_BPS) {
+    throw new RangeError(
+      `payerBps must be an integer between 0 and ${MAX_SPLIT_BPS} (inclusive)`
+    );
+  }
+  if (typeof feeBps !== "number") {
+    throw new TypeError("feeBps must be a number");
+  }
+  if (
+    !Number.isInteger(feeBps) ||
+    feeBps < 0 ||
+    feeBps > MAX_PROTOCOL_FEE_BPS
+  ) {
+    throw new RangeError(
+      `feeBps must be an integer between 0 and ${MAX_PROTOCOL_FEE_BPS} (inclusive)`
+    );
+  }
+
+  const payerAmount = (totalAmount * BigInt(payerBps)) / BPS_DIVISOR;
+  const beneficiaryAmount = totalAmount - payerAmount;
+  const feeAmount =
+    payerBps === MAX_SPLIT_BPS || feeBps === 0 || beneficiaryAmount === 0n
+      ? 0n
+      : (beneficiaryAmount * BigInt(feeBps)) / BPS_DIVISOR;
+  const netBeneficiaryAmount = beneficiaryAmount - feeAmount;
+
+  return {
+    totalAmount,
+    payerBps,
+    beneficiaryBps: MAX_SPLIT_BPS - payerBps,
+    feeBps,
+    payerAmount,
+    beneficiaryAmount,
+    feeAmount,
+    netBeneficiaryAmount,
+  };
 }
 
 /**

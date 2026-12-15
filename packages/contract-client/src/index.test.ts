@@ -5,6 +5,7 @@ import {
   EscrowContractState,
   EscrowError,
   computeProfileHash,
+  computeSplit,
   disputeRecordToScVal,
   escrowToScVal,
   feeConfigToScVal,
@@ -241,6 +242,150 @@ describe("EscrowGateClient & SDK Helpers", () => {
     assert.strictEqual(toStroops("10.50"), 105_000_000n);
     assert.strictEqual(fromStroops(105_000_000n), "10.5");
     assert.strictEqual(typeof getAnchorExchangeQuote, "function");
+  });
+
+  test("computeSplit preserves integer sum across odd stroops and zero-amount edge cases", () => {
+    for (const totalAmount of [
+      0n,
+      1n,
+      3n,
+      7n,
+      101n,
+      10_001n,
+      999_999_999_999_999n,
+    ]) {
+      for (const payerBps of [0, 1, 3333, 5000, 6667, 9999, 10_000]) {
+        for (const feeBps of [0, 1, 250, 1_000]) {
+          const split = computeSplit(totalAmount, payerBps, feeBps);
+          assert.strictEqual(split.totalAmount, totalAmount);
+          assert.strictEqual(split.payerBps, payerBps);
+          assert.strictEqual(split.beneficiaryBps, 10_000 - payerBps);
+          assert.strictEqual(split.feeBps, feeBps);
+          assert.strictEqual(
+            split.payerAmount + split.beneficiaryAmount,
+            totalAmount
+          );
+          assert.strictEqual(
+            split.netBeneficiaryAmount + split.feeAmount,
+            split.beneficiaryAmount
+          );
+          assert.strictEqual(
+            split.payerAmount + split.netBeneficiaryAmount + split.feeAmount,
+            totalAmount
+          );
+          assert.ok(split.payerAmount >= 0n);
+          assert.ok(split.beneficiaryAmount >= 0n);
+          assert.ok(split.feeAmount >= 0n);
+          assert.ok(split.netBeneficiaryAmount >= 0n);
+        }
+      }
+    }
+
+    // Specific odd-stroop floor math checks matching contracts/src/lib.rs::resolve_dispute
+    const oddHalf = computeSplit(10_001n, 5000);
+    assert.deepStrictEqual(oddHalf, {
+      totalAmount: 10_001n,
+      payerBps: 5000,
+      beneficiaryBps: 5000,
+      feeBps: 0,
+      payerAmount: 5_000n,
+      beneficiaryAmount: 5_001n,
+      feeAmount: 0n,
+      netBeneficiaryAmount: 5_001n,
+    });
+
+    const singleStroop = computeSplit(1n, 5000, 250);
+    assert.deepStrictEqual(singleStroop, {
+      totalAmount: 1n,
+      payerBps: 5000,
+      beneficiaryBps: 5000,
+      feeBps: 250,
+      payerAmount: 0n,
+      beneficiaryAmount: 1n,
+      feeAmount: 0n,
+      netBeneficiaryAmount: 1n,
+    });
+
+    const zeroTotal = computeSplit(0n, 3333, 500);
+    assert.deepStrictEqual(zeroTotal, {
+      totalAmount: 0n,
+      payerBps: 3333,
+      beneficiaryBps: 6667,
+      feeBps: 500,
+      payerAmount: 0n,
+      beneficiaryAmount: 0n,
+      feeAmount: 0n,
+      netBeneficiaryAmount: 0n,
+    });
+  });
+
+  test("computeSplit handles full release, full refund, zero-fee, and non-zero fee", () => {
+    // Full release (payerBps = 0) with zero fee (default and explicit)
+    const fullReleaseDefaultFee = computeSplit(100_000n, 0);
+    assert.deepStrictEqual(fullReleaseDefaultFee, {
+      totalAmount: 100_000n,
+      payerBps: 0,
+      beneficiaryBps: 10_000,
+      feeBps: 0,
+      payerAmount: 0n,
+      beneficiaryAmount: 100_000n,
+      feeAmount: 0n,
+      netBeneficiaryAmount: 100_000n,
+    });
+
+    const fullReleaseWithFee = computeSplit(100_007n, 0, 250);
+    assert.deepStrictEqual(fullReleaseWithFee, {
+      totalAmount: 100_007n,
+      payerBps: 0,
+      beneficiaryBps: 10_000,
+      feeBps: 250,
+      payerAmount: 0n,
+      beneficiaryAmount: 100_007n,
+      feeAmount: 2_500n,
+      netBeneficiaryAmount: 97_507n,
+    });
+
+    // Full refund (payerBps = 10_000) waives fee even when feeBps > 0
+    const fullRefund = computeSplit(999_999_999_999_999n, 10_000, 1_000);
+    assert.deepStrictEqual(fullRefund, {
+      totalAmount: 999_999_999_999_999n,
+      payerBps: 10_000,
+      beneficiaryBps: 0,
+      feeBps: 1_000,
+      payerAmount: 999_999_999_999_999n,
+      beneficiaryAmount: 0n,
+      feeAmount: 0n,
+      netBeneficiaryAmount: 0n,
+    });
+
+    // Partial split with explicit feeBps = 0 vs non-zero feeBps
+    const zeroFeeSplit = computeSplit(101n, 2500, 0);
+    assert.strictEqual(zeroFeeSplit.payerAmount, 25n);
+    assert.strictEqual(zeroFeeSplit.beneficiaryAmount, 76n);
+    assert.strictEqual(zeroFeeSplit.feeAmount, 0n);
+    assert.strictEqual(zeroFeeSplit.netBeneficiaryAmount, 76n);
+
+    const taxedSplit = computeSplit(1_000_003n, 2500, 1_000);
+    assert.strictEqual(taxedSplit.payerAmount, 250_000n);
+    assert.strictEqual(taxedSplit.beneficiaryAmount, 750_003n);
+    assert.strictEqual(taxedSplit.feeAmount, 75_000n);
+    assert.strictEqual(taxedSplit.netBeneficiaryAmount, 675_003n);
+  });
+
+  test("computeSplit rejects negative, out-of-range, and wrongly typed inputs", () => {
+    assert.throws(() => computeSplit(-1n, 5000), RangeError);
+    assert.throws(() => computeSplit(100 as unknown as bigint, 5000), TypeError);
+    assert.throws(() => computeSplit(null as unknown as bigint, 5000), TypeError);
+    assert.throws(() => computeSplit(100n, -1), RangeError);
+    assert.throws(() => computeSplit(100n, 10_001), RangeError);
+    assert.throws(() => computeSplit(100n, 50.5), RangeError);
+    assert.throws(() => computeSplit(100n, Number.NaN), RangeError);
+    assert.throws(() => computeSplit(100n, "5000" as unknown as number), TypeError);
+    assert.throws(() => computeSplit(100n, 5000, -1), RangeError);
+    assert.throws(() => computeSplit(100n, 5000, 1_001), RangeError);
+    assert.throws(() => computeSplit(100n, 5000, 2.5), RangeError);
+    assert.throws(() => computeSplit(100n, 5000, Number.POSITIVE_INFINITY), RangeError);
+    assert.throws(() => computeSplit(100n, 5000, "250" as unknown as number), TypeError);
   });
 });
 import "./crypto.test";
