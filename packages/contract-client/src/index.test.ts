@@ -1,11 +1,14 @@
 import assert from "node:assert";
 import { test, describe } from "node:test";
 import {
+  ContractError,
   EscrowGateClient,
   EscrowContractState,
   EscrowError,
   computeProfileHash,
+  decodeSwapRoute,
   disputeRecordToScVal,
+  encodeSwapRoute,
   escrowToScVal,
   feeConfigToScVal,
   formatTokenAmount,
@@ -16,13 +19,19 @@ import {
   scValToDisputeRecord,
   scValToEscrow,
   scValToFeeConfig,
+  scValToSwapRoute,
+  swapRouteToScVal,
   toStroops,
   validateClientConfig,
   validateProfileHashHex,
 } from "./index";
 import {
+  Address,
   Keypair,
+  SorobanDataBuilder,
+  Transaction,
   nativeToScVal,
+  rpc,
   scValToNative,
   xdr,
 } from "@stellar/stellar-sdk";
@@ -1065,6 +1074,249 @@ describe("Soroban struct encoding (Escrow, FeeConfig, DisputeRecord)", () => {
           )
         ),
       /resolution_note could not be decoded as UTF-8 text/
+    );
+  });
+});
+
+describe("SwapRoute builder, validation, and client helpers", () => {
+  const contractId =
+    "CBIHLECKLMXYK6FPHSGGVYF6AHNFRHR3T5EIFIS3PFQDFKDQWNR25PHT";
+  const clientConfig = {
+    contractId,
+    rpcUrl: "https://soroban-testnet.stellar.org",
+    networkPassphrase: "Test SDF Network ; September 2015",
+  };
+  const routerAddress =
+    "CDLZFC3SYJYDZT7K67VZ75HPJVIEUVNIXF47ZG2FB2RMQQVU2HHGCYSC";
+  const tokenIn = Keypair.random().publicKey();
+  const tokenHop =
+    "CA3D5KRYM6CB7OWQ6TWYRR3Z4T7GNZLKERYNZGGA5SOAOPIFY6YQGAXE";
+  const tokenOut = Keypair.random().publicKey();
+  const caller = Keypair.random().publicKey();
+
+  test("swapRouteToScVal and scValToSwapRoute round-trip canonical ScVal", () => {
+    const route = {
+      router: routerAddress,
+      tokenPath: [tokenIn, tokenHop, tokenOut],
+      minReturnAmount: 250_000_000n,
+    };
+
+    const encoded = swapRouteToScVal(route);
+    const fields = structFields(encoded);
+    assert.deepStrictEqual(
+      [...fields.keys()],
+      ["min_return_amount", "router", "token_path"]
+    );
+    assert.strictEqual(fields.get("router")!.type, "scvAddress");
+    assert.strictEqual(fields.get("token_path")!.type, "scvVec");
+    assert.strictEqual(fields.get("min_return_amount")!.type, "scvI128");
+
+    assert.deepStrictEqual(scValToSwapRoute(encoded), route);
+    assert.deepStrictEqual(decodeSwapRoute(encodeSwapRoute(route)), route);
+  });
+
+  test("swapRouteToScVal and scValToSwapRoute reject invalid routes", () => {
+    const valid = {
+      router: routerAddress,
+      tokenPath: [tokenIn, tokenOut],
+      minReturnAmount: 1n,
+    };
+
+    assert.throws(
+      () => swapRouteToScVal({ ...valid, tokenPath: [tokenIn] }),
+      /at least 2 token addresses/
+    );
+    assert.throws(
+      () => swapRouteToScVal({ ...valid, tokenPath: [] }),
+      /at least 2 token addresses/
+    );
+    assert.throws(
+      () => swapRouteToScVal({ ...valid, router: "INVALID_ROUTER" }),
+      /router must be a formatted Stellar address/
+    );
+    assert.throws(
+      () => swapRouteToScVal({ ...valid, tokenPath: [tokenIn, "BAD_TOKEN"] }),
+      /tokenPath\[1\] must be a formatted Stellar address/
+    );
+    assert.throws(
+      () => swapRouteToScVal({ ...valid, minReturnAmount: 0n }),
+      /minReturnAmount must be greater than zero/
+    );
+    assert.throws(
+      () => swapRouteToScVal({ ...valid, minReturnAmount: -50n }),
+      /minReturnAmount must be greater than zero/
+    );
+    assert.throws(
+      () =>
+        swapRouteToScVal({
+          ...valid,
+          minReturnAmount: 1n << 127n,
+        }),
+      /out of range for i128/
+    );
+    assert.throws(
+      () =>
+        swapRouteToScVal({
+          ...valid,
+          extra: true,
+        } as unknown as typeof valid),
+      /unsupported field\(s\): extra/
+    );
+
+    const encoded = swapRouteToScVal(valid);
+    assert.throws(
+      () =>
+        scValToSwapRoute(
+          withField(
+            encoded,
+            "token_path",
+            xdr.ScVal.scvVec([new Address(tokenIn).toScVal()])
+          )
+        ),
+      /at least 2 token addresses/
+    );
+    assert.throws(
+      () =>
+        scValToSwapRoute(
+          withField(
+            encoded,
+            "min_return_amount",
+            nativeToScVal(0n, { type: "i128" })
+          )
+        ),
+      /min_return_amount must be greater than zero/
+    );
+  });
+
+  test("declareSwapRoute and buildDeclareSwapRouteTx encode args and operation", () => {
+    const client = new EscrowGateClient(clientConfig);
+    const route = {
+      router: routerAddress,
+      tokenPath: [tokenIn, tokenOut],
+      minReturnAmount: 99_000n,
+    };
+
+    const args = client.buildDeclareSwapRouteTx(caller, 7n, route);
+    assert.strictEqual(args.length, 3);
+    assert.strictEqual(scValToNative(args[0]), caller);
+    assert.strictEqual(scValToNative(args[1]), 7n);
+    assert.deepStrictEqual(scValToSwapRoute(args[2]), route);
+
+    const op = client.declareSwapRoute(caller, 7n, route);
+    assert.strictEqual(op.body.type, "invokeHostFunction");
+    const invokeOp = client.buildOperation("declare_swap_route", args);
+    assert.strictEqual(
+      op.toXDR("base64"),
+      invokeOp.toXDR("base64")
+    );
+
+    assert.throws(
+      () => client.buildDeclareSwapRouteTx("INVALID", 7n, route),
+      /Invalid caller address/
+    );
+    assert.throws(
+      () => client.declareSwapRoute(caller, -1n, route),
+      /escrowId cannot be negative/
+    );
+    assert.throws(
+      () =>
+        client.declareSwapRoute(caller, 7n, {
+          ...route,
+          minReturnAmount: 0n,
+        }),
+      /minReturnAmount must be greater than zero/
+    );
+  });
+
+  test("getSwapRoute simulates query, decodes result, and parses contract errors", async () => {
+    const client = new EscrowGateClient(clientConfig);
+    const route = {
+      router: routerAddress,
+      tokenPath: [tokenIn, tokenHop, tokenOut],
+      minReturnAmount: 1_234_567n,
+    };
+    const encodedRoute = swapRouteToScVal(route);
+
+    let capturedTx: Transaction | undefined;
+    const okServer: Pick<rpc.Server, "simulateTransaction"> = {
+      simulateTransaction: async (tx: Transaction) => {
+        capturedTx = tx;
+        return {
+          id: "sim-swap-ok",
+          latestLedger: 100,
+          events: [],
+          _parsed: true,
+          minResourceFee: "100",
+          transactionData: new SorobanDataBuilder(),
+          result: {
+            auth: [],
+            retval: encodedRoute,
+          },
+        } as unknown as rpc.Api.SimulateTransactionResponse;
+      },
+    };
+
+    const getArgs = client.buildGetSwapRouteTx(12n);
+    assert.strictEqual(getArgs.length, 1);
+    assert.strictEqual(scValToNative(getArgs[0]), 12n);
+
+    const fetched = await client.getSwapRoute(12n, {
+      server: okServer,
+      sourceAccount: caller,
+    });
+    assert.deepStrictEqual(fetched, route);
+    assert.ok(capturedTx);
+    assert.strictEqual(capturedTx.source, caller);
+    assert.strictEqual(capturedTx.operations[0].type, "invokeHostFunction");
+
+    const contractErrServer: Pick<rpc.Server, "simulateTransaction"> = {
+      simulateTransaction: async () =>
+        ({
+          id: "sim-swap-err",
+          latestLedger: 100,
+          events: [],
+          _parsed: true,
+          error: "HostError: Error(Contract, #34)",
+        }) as unknown as rpc.Api.SimulateTransactionResponse,
+    };
+
+    await assert.rejects(
+      client.getSwapRoute(99n, { server: contractErrServer }),
+      (caught: unknown) => {
+        assert.ok(caught instanceof ContractError);
+        assert.strictEqual(caught.code, 34);
+        assert.strictEqual(caught.contractId, contractId);
+        return true;
+      }
+    );
+
+    const genericErrServer: Pick<rpc.Server, "simulateTransaction"> = {
+      simulateTransaction: async () =>
+        ({
+          id: "sim-swap-rpc-err",
+          latestLedger: 100,
+          events: [],
+          _parsed: true,
+          error: "RPC host unreachable",
+        }) as unknown as rpc.Api.SimulateTransactionResponse,
+    };
+
+    await assert.rejects(
+      client.getSwapRoute(99n, { server: genericErrServer }),
+      /get_swap_route simulation failed: RPC host unreachable/
+    );
+
+    assert.throws(
+      () => client.buildGetSwapRouteTx(-5n),
+      /escrowId cannot be negative/
+    );
+    await assert.rejects(
+      client.getSwapRoute(-5n, { server: okServer }),
+      /escrowId cannot be negative/
+    );
+    await assert.rejects(
+      client.getSwapRoute(1n, { server: okServer, sourceAccount: "BAD_ACCT" }),
+      /Invalid sourceAccount address/
     );
   });
 });

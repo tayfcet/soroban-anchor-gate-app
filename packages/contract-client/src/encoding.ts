@@ -18,6 +18,8 @@
  * - {@link disputeRecordToScVal} / {@link scValToDisputeRecord} — dispute
  *   records (`escrow_id`, `raised_by`, `reason_hash`, shares, optional
  *   resolution metadata, and a `Vec<BytesN<32>>` of evidence hashes).
+ * - {@link swapRouteToScVal} / {@link scValToSwapRoute} — cross-currency swap
+ *   routes (`router`, `token_path`, `min_return_amount`).
  *
  * Every encoder validates before it serializes:
  *
@@ -142,6 +144,23 @@ export interface DisputeRecord {
   resolvedAt?: bigint;
   /** Free-form resolution note (`Option<String>`). */
   resolutionNote?: string;
+}
+
+/**
+ * Cross-currency swap route declared for an escrow's initial token leg.
+ *
+ * Mirrors the contract's `SwapRoute` struct (`router`, `token_path`,
+ * `min_return_amount`). A valid route requires at least two token addresses
+ * in `tokenPath` (source token and target token, with optional intermediate
+ * hops) and a strictly positive `minReturnAmount` in `i128` smallest units.
+ */
+export interface SwapRoute {
+  /** Soroban AMM or DEX router address (`G...` or `C...` StrKey). */
+  router: string;
+  /** Ordered swap hop token contract addresses (`tokenPath.length >= 2`). */
+  tokenPath: string[];
+  /** Minimum acceptable output amount in token smallest units (`i128 > 0`). */
+  minReturnAmount: bigint;
 }
 
 /**
@@ -902,4 +921,108 @@ export function scValToDisputeRecord(scVal: xdr.ScVal): DisputeRecord {
     resolvedAt,
     resolutionNote,
   };
+}
+
+/**
+ * Encodes a {@link SwapRoute} as the contract's `SwapRoute` struct.
+ *
+ * Validates that `router` and every entry of `tokenPath` are valid Stellar
+ * StrKey addresses, that `tokenPath` contains at least two tokens, and that
+ * `minReturnAmount` is a positive `i128` bigint. Emits fields sorted
+ * lexicographically (`min_return_amount`, `router`, `token_path`).
+ *
+ * @param route - Swap route to validate and encode.
+ * @returns Canonical Soroban `scvMap` matching the contract's `SwapRoute`.
+ * @throws {Error} If any field is invalid, unknown fields are present,
+ *   `tokenPath` has fewer than two addresses, or `minReturnAmount <= 0n`.
+ */
+export function swapRouteToScVal(route: SwapRoute): xdr.ScVal {
+  const label = "SwapRoute";
+  assertRecord(route, label);
+  assertKnownFields(route, ["router", "tokenPath", "minReturnAmount"], label);
+
+  if (!Array.isArray(route.tokenPath) || route.tokenPath.length < 2) {
+    throw new Error("tokenPath must be an array with at least 2 token addresses");
+  }
+
+  const encodedPath = route.tokenPath.map((tokenAddress, index) =>
+    toAddressScVal(tokenAddress, `tokenPath[${index}]`)
+  );
+
+  const minReturnScVal = toWideIntScVal(
+    route.minReturnAmount,
+    "i128",
+    "minReturnAmount"
+  );
+  if (route.minReturnAmount <= 0n) {
+    throw new Error("minReturnAmount must be greater than zero");
+  }
+
+  return structToScVal([
+    ["min_return_amount", minReturnScVal],
+    ["router", toAddressScVal(route.router, "router")],
+    ["token_path", xdr.ScVal.scvVec(encodedPath)],
+  ]);
+}
+
+/**
+ * Decodes the contract's `SwapRoute` struct into a validated {@link SwapRoute}.
+ *
+ * Unknown fields are ignored for forward compatibility, while requiring a
+ * valid `router` address, a `token_path` vector of at least two addresses, and
+ * a positive `min_return_amount` `i128` integer.
+ *
+ * @param scVal - Soroban struct returned by `get_swap_route` or storage reads.
+ * @returns The decoded and validated swap route.
+ * @throws {Error} If the ScVal is not a valid `SwapRoute` struct.
+ */
+export function scValToSwapRoute(scVal: xdr.ScVal): SwapRoute {
+  const label = "SwapRoute";
+  const fields = structFields(scVal, label);
+
+  const pathVal = requireField(fields, "token_path", label);
+  if (pathVal.type !== "scvVec" || !Array.isArray(pathVal.vec)) {
+    throw new Error("token_path must be a Soroban vector ScVal");
+  }
+  if (pathVal.vec.length < 2) {
+    throw new Error("token_path must contain at least 2 token addresses");
+  }
+  const tokenPath = pathVal.vec.map((item, index) =>
+    addressFromScVal(item, `token_path[${index}]`)
+  );
+
+  const minReturnAmount = wideIntFromScVal(
+    requireField(fields, "min_return_amount", label),
+    "i128",
+    "min_return_amount"
+  );
+  if (minReturnAmount <= 0n) {
+    throw new Error("min_return_amount must be greater than zero");
+  }
+
+  return {
+    router: addressFromScVal(requireField(fields, "router", label), "router"),
+    tokenPath,
+    minReturnAmount,
+  };
+}
+
+/**
+ * Alias for {@link swapRouteToScVal}.
+ *
+ * @param route - Swap route to validate and encode.
+ * @returns Canonical Soroban `scvMap` matching the contract's `SwapRoute`.
+ */
+export function encodeSwapRoute(route: SwapRoute): xdr.ScVal {
+  return swapRouteToScVal(route);
+}
+
+/**
+ * Alias for {@link scValToSwapRoute}.
+ *
+ * @param scVal - Soroban struct returned by `get_swap_route`.
+ * @returns The decoded and validated swap route.
+ */
+export function decodeSwapRoute(scVal: xdr.ScVal): SwapRoute {
+  return scValToSwapRoute(scVal);
 }

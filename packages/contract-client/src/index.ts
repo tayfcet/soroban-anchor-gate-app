@@ -14,7 +14,9 @@ import {
   Account,
   Address,
   Contract,
+  Keypair,
   Operation,
+  rpc,
   StrKey,
   TransactionBuilder,
   nativeToScVal,
@@ -26,6 +28,9 @@ import { createEscrowEventIterator } from "./events";
 import type { EscrowEvent, WatchEscrowOptions } from "./events";
 import { validateNetworkConfig, validateRpcUrl } from "./config";
 import type { NetworkName } from "./config";
+import { scValToSwapRoute, swapRouteToScVal } from "./encoding";
+import type { SwapRoute } from "./encoding";
+import { parseContractError } from "./errors";
 
 /**
  * Connection and network settings required by {@link EscrowGateClient}.
@@ -167,6 +172,16 @@ export interface EscrowRecordView {
   status: EscrowContractState;
   /** Unix timestamp, in seconds, when the escrow becomes refundable. */
   unlockTimestamp: bigint;
+}
+
+/**
+ * Options for reading an escrow's declared swap route through {@link EscrowGateClient.getSwapRoute}.
+ */
+export interface GetSwapRouteOptions {
+  /** Injectable Soroban RPC server, primarily for tests or custom transports. */
+  server?: Pick<rpc.Server, "simulateTransaction">;
+  /** Optional `G...` source account used when building the read-only simulation transaction. */
+  sourceAccount?: string;
 }
 
 /**
@@ -594,6 +609,128 @@ export class EscrowGateClient {
   }
 
   /**
+   * Builds arguments for the contract's `declare_swap_route` method.
+   *
+   * @param caller - Payer or admin Stellar address (`G...` or `C...`) authorizing the call.
+   * @param escrowId - Target escrow identifier (`u64 >= 0`).
+   * @param route - Validated swap route definition.
+   * @returns ScVal arguments in contract call order (`caller`, `escrow_id`, `route`).
+   * @throws {Error} If `caller` is invalid, `escrowId` is negative, or `route` fails validation.
+   */
+  public buildDeclareSwapRouteTx(
+    caller: string,
+    escrowId: bigint,
+    route: SwapRoute
+  ): xdr.ScVal[] {
+    if (
+      typeof caller !== "string" ||
+      caller.trim() !== caller ||
+      !isValidAddress(caller)
+    ) {
+      throw new Error(`Invalid caller address: ${String(caller)}`);
+    }
+    if (typeof escrowId !== "bigint" || escrowId < 0n) {
+      throw new Error("escrowId cannot be negative");
+    }
+    return [
+      new Address(caller).toScVal(),
+      nativeToScVal(escrowId, { type: "u64" }),
+      swapRouteToScVal(route),
+    ];
+  }
+
+  /**
+   * Builds an invocation operation for `declare_swap_route`.
+   *
+   * @param caller - Payer or admin Stellar address authorizing the call.
+   * @param escrowId - Target escrow identifier (`u64 >= 0`).
+   * @param route - Validated swap route definition.
+   * @returns An operation ready to be added to a `TransactionBuilder`.
+   * @throws {Error} If any argument or swap route field is invalid.
+   */
+  public declareSwapRoute(
+    caller: string,
+    escrowId: bigint,
+    route: SwapRoute
+  ): xdr.Operation {
+    return this.buildOperation(
+      "declare_swap_route",
+      this.buildDeclareSwapRouteTx(caller, escrowId, route)
+    );
+  }
+
+  /**
+   * Builds arguments for the contract's `get_swap_route` query.
+   *
+   * @param escrowId - Identifier of the escrow whose swap route to query (`u64 >= 0`).
+   * @returns ScVal arguments containing the escrow ID.
+   * @throws {Error} If `escrowId` is not a non-negative `u64` bigint.
+   */
+  public buildGetSwapRouteTx(escrowId: bigint): xdr.ScVal[] {
+    if (typeof escrowId !== "bigint" || escrowId < 0n) {
+      throw new Error("escrowId cannot be negative");
+    }
+    return [nativeToScVal(escrowId, { type: "u64" })];
+  }
+
+  /**
+   * Queries the on-chain swap route recorded for `escrowId` via Soroban RPC simulation.
+   *
+   * @param escrowId - Identifier of the escrow to inspect (`u64 >= 0`).
+   * @param options - Optional injectable RPC server and source account override.
+   * @returns Decoded and validated {@link SwapRoute} struct.
+   * @throws {ContractError} When the contract rejects the query (for example `SwapFailed`).
+   * @throws {Error} When inputs are invalid or the RPC simulation returns no result.
+   */
+  public async getSwapRoute(
+    escrowId: bigint,
+    options: GetSwapRouteOptions = {}
+  ): Promise<SwapRoute> {
+    if (options === null || typeof options !== "object" || Array.isArray(options)) {
+      throw new TypeError("options must be an object");
+    }
+    const sourceAccount = options.sourceAccount ?? Keypair.random().publicKey();
+    if (
+      typeof sourceAccount !== "string" ||
+      sourceAccount.trim() !== sourceAccount ||
+      !StrKey.isValidEd25519PublicKey(sourceAccount)
+    ) {
+      throw new Error(`Invalid sourceAccount address: ${String(sourceAccount)}`);
+    }
+
+    const args = this.buildGetSwapRouteTx(escrowId);
+    const transaction = new TransactionBuilder(new Account(sourceAccount, "0"), {
+      fee: "100",
+      networkPassphrase: this.config.networkPassphrase,
+    })
+      .addOperation(this.buildOperation("get_swap_route", args))
+      .setTimeout(30)
+      .build();
+
+    const server =
+      options.server ??
+      new rpc.Server(this.config.rpcUrl, {
+        allowHttp: this.config.rpcUrl.startsWith("http://"),
+      });
+    const response = await server.simulateTransaction(transaction);
+    if (rpc.Api.isSimulationError(response)) {
+      const contractError = parseContractError(response, {
+        contractId: this.config.contractId,
+      });
+      if (contractError) {
+        throw contractError;
+      }
+      throw new Error(`get_swap_route simulation failed: ${response.error}`);
+    }
+
+    const retval = "result" in response ? response.result?.retval : undefined;
+    if (!retval) {
+      throw new Error("get_swap_route simulation returned no result");
+    }
+    return scValToSwapRoute(retval);
+  }
+
+  /**
    * Creates a Soroban contract invocation operation for a supported method.
    *
    * @param method - Contract method name to invoke.
@@ -613,7 +750,9 @@ export class EscrowGateClient {
       | "get_counter"
       | "get_admin"
       | "get_treasury"
-      | "get_fee_bps",
+      | "get_fee_bps"
+      | "declare_swap_route"
+      | "get_swap_route",
     args: xdr.ScVal[]
   ): xdr.Operation {
     return this.contract.call(method, ...args);
