@@ -4,8 +4,13 @@ import {
   EscrowGateClient,
   EscrowContractState,
   EscrowError,
+  buildStreamLedgerKey,
   computeProfileHash,
+  computeStreamTotalAmount,
+  computeStreamWithdrawable,
+  decodeEscrowStream,
   disputeRecordToScVal,
+  escrowStreamToScVal,
   escrowToScVal,
   feeConfigToScVal,
   formatTokenAmount,
@@ -15,12 +20,14 @@ import {
   parseTokenAmount,
   scValToDisputeRecord,
   scValToEscrow,
+  scValToEscrowStream,
   scValToFeeConfig,
   toStroops,
   validateClientConfig,
   validateProfileHashHex,
 } from "./index";
 import {
+  Address,
   Keypair,
   nativeToScVal,
   scValToNative,
@@ -1065,6 +1072,283 @@ describe("Soroban struct encoding (Escrow, FeeConfig, DisputeRecord)", () => {
           )
         ),
       /resolution_note could not be decoded as UTF-8 text/
+    );
+  });
+});
+
+describe("Recurring Payment Streams (#302)", () => {
+  const validContractId =
+    "CBIHLECKLMXYK6FPHSGGVYF6AHNFRHR3T5EIFIS3PFQDFKDQWNR25PHT";
+  const validConfig = {
+    contractId: validContractId,
+    rpcUrl: "https://soroban-testnet.stellar.org",
+    networkPassphrase: "Test SDF Network ; September 2015",
+  };
+  const payer = Keypair.random().publicKey();
+  const beneficiary = Keypair.random().publicKey();
+  const token = Keypair.random().publicKey();
+  const I128_MAX = (1n << 127n) - 1n;
+  const U64_MAX = (1n << 64n) - 1n;
+
+  const sampleStream = {
+    payer,
+    beneficiary,
+    token,
+    ratePerSecond: 250n,
+    lastWithdrawn: 1_760_000_000n,
+    endTime: 1_760_003_600n,
+    terminated: false,
+  };
+
+  test("escrowStreamToScVal and decodeEscrowStream round-trip stream structs", () => {
+    const encoded = escrowStreamToScVal(sampleStream);
+    const fields = structFields(encoded);
+    assert.deepStrictEqual(
+      [...fields.keys()].sort(),
+      [
+        "beneficiary",
+        "end_time",
+        "last_withdrawn",
+        "payer",
+        "rate_per_second",
+        "terminated",
+        "token",
+      ]
+    );
+    assert.strictEqual(fields.get("rate_per_second")!.type, "scvI128");
+    assert.strictEqual(fields.get("last_withdrawn")!.type, "scvU64");
+    assert.strictEqual(fields.get("end_time")!.type, "scvU64");
+    assert.strictEqual(fields.get("terminated")!.type, "scvBool");
+
+    assert.deepStrictEqual(decodeEscrowStream(encoded), sampleStream);
+    assert.deepStrictEqual(scValToEscrowStream(encoded), sampleStream);
+
+    const terminatedStream = {
+      ...sampleStream,
+      ratePerSecond: I128_MAX,
+      lastWithdrawn: 0n,
+      endTime: U64_MAX,
+      terminated: true,
+    };
+    assert.deepStrictEqual(
+      decodeEscrowStream(escrowStreamToScVal(terminatedStream)),
+      terminatedStream
+    );
+
+    assert.throws(
+      () => escrowStreamToScVal({ ...sampleStream, ratePerSecond: 0n }),
+      /ratePerSecond must be greater than zero/
+    );
+    assert.throws(
+      () =>
+        decodeEscrowStream(
+          withField(encoded, "rate_per_second", nativeToScVal(0n, { type: "i128" }))
+        ),
+      /rate_per_second must be greater than zero/
+    );
+  });
+
+  test("computeStreamTotalAmount and computeStreamWithdrawable handle BigInt bounds and boundaries", () => {
+    assert.strictEqual(computeStreamTotalAmount(500n, 3600n), 1_800_000n);
+    assert.strictEqual(computeStreamTotalAmount(I128_MAX, 1n), I128_MAX);
+
+    assert.throws(
+      () => computeStreamTotalAmount(0n, 10n),
+      /ratePerSecond must be greater than zero/
+    );
+    assert.throws(
+      () => computeStreamTotalAmount(-1n, 10n),
+      /ratePerSecond must be greater than zero/
+    );
+    assert.throws(
+      () => computeStreamTotalAmount(10n, 0n),
+      /durationSeconds must be greater than zero/
+    );
+    assert.throws(
+      () => computeStreamTotalAmount(10n, U64_MAX + 1n),
+      /out of range for u64/
+    );
+    assert.throws(
+      () => computeStreamTotalAmount(I128_MAX, 2n),
+      /overflows i128/
+    );
+
+    // Before lastWithdrawn -> clamped to 0n
+    assert.strictEqual(
+      computeStreamWithdrawable(sampleStream, sampleStream.lastWithdrawn - 10n),
+      0n
+    );
+    // At lastWithdrawn -> 0n
+    assert.strictEqual(
+      computeStreamWithdrawable(sampleStream, sampleStream.lastWithdrawn),
+      0n
+    );
+    // Mid-stream -> 100s * 250 = 25_000n
+    assert.strictEqual(
+      computeStreamWithdrawable(sampleStream, sampleStream.lastWithdrawn + 100n),
+      25_000n
+    );
+    // At and past endTime -> capped at endTime
+    assert.strictEqual(
+      computeStreamWithdrawable(sampleStream, sampleStream.endTime),
+      900_000n
+    );
+    assert.strictEqual(
+      computeStreamWithdrawable(sampleStream, sampleStream.endTime + 5_000n),
+      900_000n
+    );
+    // Already withdrawn through endTime -> 0n
+    assert.strictEqual(
+      computeStreamWithdrawable(
+        { ...sampleStream, lastWithdrawn: sampleStream.endTime },
+        sampleStream.endTime + 100n
+      ),
+      0n
+    );
+    assert.throws(
+      () => computeStreamWithdrawable(sampleStream, -1n),
+      /nowSeconds is out of range for u64/
+    );
+  });
+
+  test("createStream, streamWithdraw, and terminateStream encode args/ops and validate inputs", () => {
+    const client = new EscrowGateClient(validConfig);
+
+    const createArgs = client.buildCreateStreamTx({
+      payer,
+      beneficiary,
+      token,
+      ratePerSecond: 100n,
+      durationSeconds: 3600n,
+    });
+    assert.strictEqual(createArgs.length, 5);
+    assert.strictEqual(scValToNative(createArgs[0]), payer);
+    assert.strictEqual(scValToNative(createArgs[1]), beneficiary);
+    assert.strictEqual(scValToNative(createArgs[2]), token);
+    assert.strictEqual(scValToNative(createArgs[3]), 100n);
+    assert.strictEqual(scValToNative(createArgs[4]), 3600n);
+
+    const createOp = client.createStream({
+      payer,
+      beneficiary,
+      token,
+      ratePerSecond: 100n,
+      durationSeconds: 3600n,
+    });
+    assert.strictEqual(createOp.body.type, "invokeHostFunction");
+    if (createOp.body.type !== "invokeHostFunction") throw new Error("unexpected");
+    const createHf = createOp.body.invokeHostFunctionOp.hostFunction;
+    if (createHf.type !== "hostFunctionTypeInvokeContract") {
+      throw new Error("unexpected");
+    }
+    assert.strictEqual(createHf.invokeContract.functionName.toString(), "create_stream");
+    assert.strictEqual(createHf.invokeContract.args.length, 5);
+
+    const withdrawOp = client.streamWithdraw(9n);
+    assert.strictEqual(withdrawOp.body.type, "invokeHostFunction");
+    if (withdrawOp.body.type !== "invokeHostFunction") throw new Error("unexpected");
+    const withdrawHf = withdrawOp.body.invokeHostFunctionOp.hostFunction;
+    if (withdrawHf.type !== "hostFunctionTypeInvokeContract") {
+      throw new Error("unexpected");
+    }
+    assert.strictEqual(
+      withdrawHf.invokeContract.functionName.toString(),
+      "stream_withdraw"
+    );
+    assert.strictEqual(scValToNative(withdrawHf.invokeContract.args[0]), 9n);
+
+    const terminateOp = client.terminateStream({ streamId: 9n, payer });
+    assert.strictEqual(terminateOp.body.type, "invokeHostFunction");
+    if (terminateOp.body.type !== "invokeHostFunction") throw new Error("unexpected");
+    const terminateHf = terminateOp.body.invokeHostFunctionOp.hostFunction;
+    if (terminateHf.type !== "hostFunctionTypeInvokeContract") {
+      throw new Error("unexpected");
+    }
+    assert.strictEqual(
+      terminateHf.invokeContract.functionName.toString(),
+      "terminate_stream"
+    );
+    assert.strictEqual(scValToNative(terminateHf.invokeContract.args[0]), 9n);
+    assert.strictEqual(scValToNative(terminateHf.invokeContract.args[1]), payer);
+
+    // Rejections
+    assert.throws(
+      () =>
+        client.createStream({
+          payer: "BAD",
+          beneficiary,
+          token,
+          ratePerSecond: 100n,
+          durationSeconds: 60n,
+        }),
+      /Invalid payer address/
+    );
+    assert.throws(
+      () =>
+        client.createStream({
+          payer,
+          beneficiary,
+          token,
+          ratePerSecond: I128_MAX,
+          durationSeconds: 2n,
+        }),
+      /overflows i128/
+    );
+    assert.throws(() => client.streamWithdraw(-1n), /streamId cannot be negative/);
+    assert.throws(
+      () => client.terminateStream({ streamId: -1n, payer }),
+      /streamId cannot be negative/
+    );
+    assert.throws(
+      () => client.terminateStream({ streamId: 1n, payer: "BAD" }),
+      /Invalid payer address/
+    );
+  });
+
+  test("buildStreamLedgerKey and getStream read DataKey::Stream(stream_id) via RPC", async () => {
+    const client = new EscrowGateClient(validConfig);
+    const key = buildStreamLedgerKey(validContractId, 4n);
+    assert.strictEqual(key.type, "contractData");
+    if (key.type !== "contractData") throw new Error("unexpected");
+    assert.strictEqual(
+      key.contractData.durability.name,
+      xdr.ContractDataDurability.persistent.name
+    );
+    assert.deepStrictEqual(scValToNative(key.contractData.key), ["Stream", 4n]);
+
+    const streamScVal = escrowStreamToScVal(sampleStream);
+    const ledgerData = xdr.LedgerEntryData.contractData(
+      new xdr.ContractDataEntry({
+        ext: xdr.ExtensionPoint.v0(),
+        contract: new Address(validContractId).toScAddress(),
+        key: key.contractData.key,
+        durability: xdr.ContractDataDurability.persistent,
+        val: streamScVal,
+      })
+    );
+
+    const foundServer = {
+      getLedgerEntries: async (requestedKey: xdr.LedgerKey) => {
+        assert.strictEqual(requestedKey.toXDR("base64"), key.toXDR("base64"));
+        return {
+          entries: [{ key, val: ledgerData, liveUntilLedgerSeq: 500_000 }],
+          latestLedger: 100_000,
+        };
+      },
+    } as never;
+
+    const found = await client.getStream(4n, { server: foundServer });
+    assert.deepStrictEqual(found, sampleStream);
+
+    const missingServer = {
+      getLedgerEntries: async () => ({ entries: [], latestLedger: 100_000 }),
+    } as never;
+    const missing = await client.getStream(99n, { server: missingServer });
+    assert.strictEqual(missing, null);
+
+    await assert.rejects(
+      () => client.getStream(-1n, { server: missingServer }),
+      /streamId cannot be negative/
     );
   });
 });

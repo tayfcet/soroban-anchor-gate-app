@@ -18,6 +18,7 @@ import {
   StrKey,
   TransactionBuilder,
   nativeToScVal,
+  rpc,
   scValToNative,
   xdr,
 } from "@stellar/stellar-sdk";
@@ -26,6 +27,52 @@ import { createEscrowEventIterator } from "./events";
 import type { EscrowEvent, WatchEscrowOptions } from "./events";
 import { validateNetworkConfig, validateRpcUrl } from "./config";
 import type { NetworkName } from "./config";
+import {
+  computeStreamTotalAmount,
+  decodeEscrowStream,
+} from "./encoding";
+import type { EscrowStream } from "./encoding";
+
+const U64_MAX = (1n << 64n) - 1n;
+
+/**
+ * Validates and encodes a `u64` identifier (such as `escrowId` or `streamId`).
+ *
+ * @param id - Candidate non-negative 64-bit unsigned integer.
+ * @param field - Field name used in error messages.
+ * @returns Encoded Soroban `u64` `ScVal`.
+ * @throws {Error} If `id` is not a `bigint`, is negative, or exceeds `u64`.
+ */
+function toU64IdScVal(id: bigint, field: string = "escrowId"): xdr.ScVal {
+  if (typeof id !== "bigint") {
+    throw new Error(`${field} must be a bigint`);
+  }
+  if (id < 0n) {
+    throw new Error(`${field} cannot be negative`);
+  }
+  if (id > U64_MAX) {
+    throw new Error(`${field} is out of range for u64`);
+  }
+  return nativeToScVal(id, { type: "u64" });
+}
+
+/**
+ * Validates that a value is a canonical `G...` or `C...` address without
+ * surrounding whitespace.
+ *
+ * @param address - Candidate Stellar address.
+ * @param field - Field name used in error messages.
+ * @throws {Error} If the address is not a valid Stellar StrKey.
+ */
+function assertAddress(address: unknown, field: string): asserts address is string {
+  if (
+    typeof address !== "string" ||
+    address.trim() !== address ||
+    !isValidAddress(address)
+  ) {
+    throw new Error(`Invalid ${field} address: ${String(address)}`);
+  }
+}
 
 /**
  * Connection and network settings required by {@link EscrowGateClient}.
@@ -150,6 +197,41 @@ export interface SetTokenWhitelistParams {
 }
 
 /**
+ * Arguments for creating a recurring payment stream through `create_stream`.
+ */
+export interface CreateStreamParams {
+  /** Stellar account funding and owning the payment stream. */
+  payer: string;
+  /** Stellar account receiving streamed withdrawals. */
+  beneficiary: string;
+  /** Token contract address streamed to the beneficiary. */
+  token: string;
+  /** Positive token amount streamed per second (`i128`). */
+  ratePerSecond: bigint;
+  /** Positive stream duration in seconds (`u64`). */
+  durationSeconds: bigint;
+}
+
+/**
+ * Arguments for terminating a recurring payment stream early through
+ * `terminate_stream`.
+ */
+export interface TerminateStreamParams {
+  /** Identifier of the payment stream to terminate (`u64`). */
+  streamId: bigint;
+  /** Stellar account of the stream payer authorized to terminate it. */
+  payer: string;
+}
+
+/**
+ * Options for {@link EscrowGateClient.getStream}.
+ */
+export interface GetStreamOptions {
+  /** Optional injectable RPC server exposing `getLedgerEntries`. */
+  server?: Pick<rpc.Server, "getLedgerEntries">;
+}
+
+/**
  * Decoded view of an escrow record returned by `get_escrow`.
  */
 export interface EscrowRecordView {
@@ -245,6 +327,33 @@ export function validateProfileHashHex(hashHex: string): void {
   if (!hexRegex.test(hashHex)) {
     throw new Error("profileHash must be exactly 32 bytes (64 hex characters)");
   }
+}
+
+/**
+ * Builds the persistent `DataKey::Stream(stream_id)` ledger key for reading
+ * an {@link EscrowStream} directly from Soroban ledger storage.
+ *
+ * @param contractId - Soroban contract ID (`C...`) holding the stream entries.
+ * @param streamId - Identifier of the stream to look up (`u64`).
+ * @returns Persistent contract-data `LedgerKey`.
+ * @throws {Error} If `contractId` is not a valid `C...` contract ID or
+ *   `streamId` is not a valid `u64` `bigint`.
+ */
+export function buildStreamLedgerKey(
+  contractId: string,
+  streamId: bigint
+): xdr.LedgerKey {
+  if (!contractId || !StrKey.isValidContract(contractId)) {
+    throw new Error(`Invalid contract ID format: ${String(contractId)}`);
+  }
+  const streamIdScVal = toU64IdScVal(streamId, "streamId");
+  return xdr.LedgerKey.contractData(
+    new xdr.LedgerKeyContractData({
+      contract: new Address(contractId).toScAddress(),
+      key: xdr.ScVal.scvVec([xdr.ScVal.scvSymbol("Stream"), streamIdScVal]),
+      durability: xdr.ContractDataDurability.persistent,
+    })
+  );
 }
 
 /**
@@ -594,6 +703,141 @@ export class EscrowGateClient {
   }
 
   /**
+   * Builds arguments for the contract's `create_stream` method.
+   *
+   * Validates all addresses, positive `ratePerSecond` and `durationSeconds`,
+   * and verifies `ratePerSecond * durationSeconds` fits in signed `i128` via
+   * {@link computeStreamTotalAmount}.
+   *
+   * @param params - Stream payer, beneficiary, token, rate, and duration.
+   * @returns ScVal arguments in contract call order:
+   *   `[payer, beneficiary, token, rate_per_second, duration]`.
+   * @throws {Error} If any address is invalid, rate/duration is non-positive,
+   *   or the total stream amount overflows `i128`.
+   */
+  public buildCreateStreamTx(params: CreateStreamParams): xdr.ScVal[] {
+    if (!params || typeof params !== "object") {
+      throw new TypeError("CreateStreamParams is required");
+    }
+    assertAddress(params.payer, "payer");
+    assertAddress(params.beneficiary, "beneficiary");
+    assertAddress(params.token, "token");
+    computeStreamTotalAmount(params.ratePerSecond, params.durationSeconds);
+
+    return [
+      new Address(params.payer).toScVal(),
+      new Address(params.beneficiary).toScVal(),
+      new Address(params.token).toScVal(),
+      nativeToScVal(params.ratePerSecond, { type: "i128" }),
+      nativeToScVal(params.durationSeconds, { type: "u64" }),
+    ];
+  }
+
+  /**
+   * Builds a Soroban contract invocation operation for `create_stream`.
+   *
+   * @param params - Stream payer, beneficiary, token, rate, and duration.
+   * @returns An operation ready to be added to a `TransactionBuilder`.
+   * @throws {Error} If any parameter fails validation.
+   */
+  public createStream(params: CreateStreamParams): xdr.Operation {
+    return this.buildOperation("create_stream", this.buildCreateStreamTx(params));
+  }
+
+  /**
+   * Builds arguments for the contract's `stream_withdraw` method.
+   *
+   * @param streamId - Identifier of the stream to withdraw from (`u64`).
+   * @returns ScVal arguments containing `[stream_id]`.
+   * @throws {Error} If `streamId` is not a non-negative `u64` `bigint`.
+   */
+  public buildStreamWithdrawTx(streamId: bigint): xdr.ScVal[] {
+    return [toU64IdScVal(streamId, "streamId")];
+  }
+
+  /**
+   * Builds a Soroban contract invocation operation for `stream_withdraw`.
+   *
+   * @param streamId - Identifier of the stream to withdraw from (`u64`).
+   * @returns An operation ready to be added to a `TransactionBuilder`.
+   * @throws {Error} If `streamId` is invalid.
+   */
+  public streamWithdraw(streamId: bigint): xdr.Operation {
+    return this.buildOperation(
+      "stream_withdraw",
+      this.buildStreamWithdrawTx(streamId)
+    );
+  }
+
+  /**
+   * Builds arguments for the contract's `terminate_stream` method.
+   *
+   * @param params - Stream identifier and payer address.
+   * @returns ScVal arguments in contract call order: `[stream_id, payer]`.
+   * @throws {Error} If `streamId` is invalid or `payer` is not a valid Stellar
+   *   address.
+   */
+  public buildTerminateStreamTx(params: TerminateStreamParams): xdr.ScVal[] {
+    if (!params || typeof params !== "object") {
+      throw new TypeError("TerminateStreamParams is required");
+    }
+    const streamIdScVal = toU64IdScVal(params.streamId, "streamId");
+    assertAddress(params.payer, "payer");
+    return [streamIdScVal, new Address(params.payer).toScVal()];
+  }
+
+  /**
+   * Builds a Soroban contract invocation operation for `terminate_stream`.
+   *
+   * @param params - Stream identifier and payer address.
+   * @returns An operation ready to be added to a `TransactionBuilder`.
+   * @throws {Error} If any parameter fails validation.
+   */
+  public terminateStream(params: TerminateStreamParams): xdr.Operation {
+    return this.buildOperation(
+      "terminate_stream",
+      this.buildTerminateStreamTx(params)
+    );
+  }
+
+  /**
+   * Reads a recurring payment stream directly from persistent contract ledger
+   * storage at `DataKey::Stream(stream_id)`.
+   *
+   * @param streamId - Identifier of the stream to fetch (`u64`).
+   * @param options - Optional injectable RPC server override.
+   * @returns The decoded {@link EscrowStream}, or `null` when no ledger entry
+   *   exists for `streamId`.
+   * @throws {Error} If `streamId` is invalid or the ledger entry payload is
+   *   malformed.
+   */
+  public async getStream(
+    streamId: bigint,
+    options: GetStreamOptions = {}
+  ): Promise<EscrowStream | null> {
+    const key = buildStreamLedgerKey(this.config.contractId, streamId);
+    const server =
+      options.server ??
+      new rpc.Server(this.config.rpcUrl, {
+        allowHttp: this.config.rpcUrl.startsWith("http://"),
+      });
+    const res = await server.getLedgerEntries(key);
+    const entry = res.entries?.[0];
+    if (!entry) {
+      return null;
+    }
+    const entryData = entry.val;
+    if (
+      !entryData ||
+      entryData.type !== "contractData" ||
+      !entryData.contractData?.val
+    ) {
+      throw new Error(`Unexpected ledger entry payload for stream ${streamId}`);
+    }
+    return decodeEscrowStream(entryData.contractData.val);
+  }
+
+  /**
    * Creates a Soroban contract invocation operation for a supported method.
    *
    * @param method - Contract method name to invoke.
@@ -604,6 +848,9 @@ export class EscrowGateClient {
     method:
       | "init"
       | "create_escrow"
+      | "create_stream"
+      | "stream_withdraw"
+      | "terminate_stream"
       | "release_to_anchor"
       | "refund"
       | "resolve_dispute"
