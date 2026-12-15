@@ -4,7 +4,10 @@ import {
   EscrowGateClient,
   EscrowContractState,
   EscrowError,
+  MAX_DISBURSEMENT_COMMITMENTS,
   computeProfileHash,
+  disbursementCommitmentToScVal,
+  disbursementCommitmentsToScVal,
   disputeRecordToScVal,
   escrowToScVal,
   feeConfigToScVal,
@@ -13,6 +16,8 @@ import {
   getAnchorExchangeQuote,
   isValidAddress,
   parseTokenAmount,
+  scValToDisbursementCommitment,
+  scValToDisbursementCommitments,
   scValToDisputeRecord,
   scValToEscrow,
   scValToFeeConfig,
@@ -1065,6 +1070,259 @@ describe("Soroban struct encoding (Escrow, FeeConfig, DisputeRecord)", () => {
           )
         ),
       /resolution_note could not be decoded as UTF-8 text/
+    );
+  });
+});
+
+describe("DisbursementCommitment codec & releaseSplit (#304)", () => {
+  const validContractId =
+    "CBIHLECKLMXYK6FPHSGGVYF6AHNFRHR3T5EIFIS3PFQDFKDQWNR25PHT";
+  const validConfig = {
+    contractId: validContractId,
+    rpcUrl: "https://soroban-testnet.stellar.org",
+    networkPassphrase: "Test SDF Network ; September 2015",
+  };
+  const caller = Keypair.random().publicKey();
+  const recipientA = Keypair.random().publicKey();
+  const recipientB = Keypair.random().publicKey();
+  const hashA =
+    "e0a9e37d5cb17ded767cf3b2c5a6b12b58403f1a92c909f8555f9c93e18d91e4";
+  const hashB =
+    "24c294836d22e6e751d223ceb2e983f9dbf2214a0af1e476d6fe860ea91907c1";
+  const I128_MAX = (1n << 127n) - 1n;
+
+  test("round-trips 1 leg and 20 legs with canonical sorted struct fields", () => {
+    assert.strictEqual(MAX_DISBURSEMENT_COMMITMENTS, 20);
+
+    const single = [
+      {
+        recipient: recipientA,
+        amount: 250_000_000n,
+        commitmentHashHex: hashA.toUpperCase(),
+      },
+    ];
+    const singleScVal = disbursementCommitmentsToScVal(single);
+    assert.strictEqual(singleScVal.type, "scvVec");
+    if (singleScVal.type !== "scvVec" || !singleScVal.vec) {
+      throw new Error("Expected scvVec");
+    }
+    const firstFields = structFields(singleScVal.vec[0]);
+    assert.deepStrictEqual(
+      [...firstFields.keys()],
+      ["amount", "commitment_hash", "recipient"]
+    );
+    assert.deepStrictEqual(scValToDisbursementCommitments(singleScVal), [
+      {
+        recipient: recipientA,
+        amount: 250_000_000n,
+        commitmentHashHex: hashA,
+      },
+    ]);
+
+    const twenty = Array.from({ length: 20 }, (_, i) => ({
+      recipient: i % 2 === 0 ? recipientA : recipientB,
+      amount: BigInt(i + 1) * 1_000_000n,
+      commitmentHashHex: i % 2 === 0 ? hashA : hashB,
+    }));
+    const twentyScVal = disbursementCommitmentsToScVal(twenty);
+    if (twentyScVal.type !== "scvVec" || !twentyScVal.vec) {
+      throw new Error("Expected scvVec");
+    }
+    assert.strictEqual(twentyScVal.vec.length, 20);
+    assert.deepStrictEqual(scValToDisbursementCommitments(twentyScVal), twenty);
+
+    // Supports contract C-address recipients and I128_MAX bounds.
+    const contractLeg = {
+      recipient: validContractId,
+      amount: I128_MAX,
+      commitmentHashHex: hashB,
+    };
+    assert.deepStrictEqual(
+      scValToDisbursementCommitment(disbursementCommitmentToScVal(contractLeg)),
+      contractLeg
+    );
+  });
+
+  test("rejects 0 legs, 21 legs, custom max exceeded, non-positive amounts, and invalid fields", () => {
+    const validLeg = {
+      recipient: recipientA,
+      amount: 100n,
+      commitmentHashHex: hashA,
+    };
+
+    assert.throws(
+      () => disbursementCommitmentsToScVal([]),
+      /at least 1 entry/
+    );
+
+    const twentyOne = Array.from({ length: 21 }, () => ({ ...validLeg }));
+    assert.throws(
+      () => disbursementCommitmentsToScVal(twentyOne),
+      /cannot exceed 20 entries \(got 21\)/
+    );
+
+    // Custom deployment cap (e.g. 10 in reference contract).
+    const eleven = Array.from({ length: 11 }, () => ({ ...validLeg }));
+    assert.throws(
+      () => disbursementCommitmentsToScVal(eleven, 10),
+      /cannot exceed 10 entries \(got 11\)/
+    );
+    assert.throws(
+      () => disbursementCommitmentsToScVal([validLeg], 0),
+      /maxCommitments must be a positive integer/
+    );
+
+    // Amount <= 0n and i128 overflow
+    assert.throws(
+      () => disbursementCommitmentToScVal({ ...validLeg, amount: 0n }),
+      /amount must be greater than zero/
+    );
+    assert.throws(
+      () => disbursementCommitmentToScVal({ ...validLeg, amount: -5n }),
+      /amount must be greater than zero/
+    );
+    assert.throws(
+      () => disbursementCommitmentToScVal({ ...validLeg, amount: I128_MAX + 1n }),
+      /amount is out of range for i128/
+    );
+    assert.throws(
+      () =>
+        disbursementCommitmentToScVal({
+          ...validLeg,
+          amount: 10 as unknown as bigint,
+        }),
+      /amount must be a bigint/
+    );
+
+    // Invalid recipient and hash
+    assert.throws(
+      () => disbursementCommitmentToScVal({ ...validLeg, recipient: "BAD_ADDR" }),
+      /recipient must be a formatted Stellar address/
+    );
+    assert.throws(
+      () =>
+        disbursementCommitmentToScVal({
+          ...validLeg,
+          recipient: ` ${recipientA}`,
+        }),
+      /recipient must be a formatted Stellar address/
+    );
+    assert.throws(
+      () =>
+        disbursementCommitmentToScVal({
+          ...validLeg,
+          commitmentHashHex: hashA.slice(0, 62),
+        }),
+      /commitmentHashHex must be exactly 32 bytes/
+    );
+    assert.throws(
+      () =>
+        disbursementCommitmentToScVal({
+          ...validLeg,
+          commitmentHashHex: `0x${hashA}`,
+        }),
+      /commitmentHashHex must be exactly 32 bytes/
+    );
+    assert.throws(
+      () =>
+        disbursementCommitmentToScVal({
+          ...validLeg,
+          extraField: true,
+        } as unknown as typeof validLeg),
+      /unsupported field/
+    );
+
+    // Malformed ScVal decode rejections
+    assert.throws(
+      () => scValToDisbursementCommitments(xdr.ScVal.scvVec([])),
+      /at least 1 entry/
+    );
+    assert.throws(
+      () => scValToDisbursementCommitments(nativeToScVal(1)),
+      /must be a Soroban vector ScVal/
+    );
+    assert.throws(
+      () =>
+        scValToDisbursementCommitment(
+          withField(
+            disbursementCommitmentToScVal(validLeg),
+            "amount",
+            nativeToScVal(0n, { type: "i128" })
+          )
+        ),
+      /amount must be greater than zero/
+    );
+  });
+
+  test("buildReleaseSplitTx and releaseSplit encode operation and validate parameters", () => {
+    const client = new EscrowGateClient(validConfig);
+    const commitments = [
+      { recipient: recipientA, amount: 700_000n, commitmentHashHex: hashA },
+      { recipient: recipientB, amount: 300_000n, commitmentHashHex: hashB },
+    ];
+
+    const args = client.buildReleaseSplitTx({
+      escrowId: 7n,
+      caller,
+      commitments,
+    });
+    assert.strictEqual(args.length, 3);
+    assert.strictEqual(scValToNative(args[0]), 7n);
+    assert.strictEqual(scValToNative(args[1]), caller);
+    assert.deepStrictEqual(scValToDisbursementCommitments(args[2]), commitments);
+
+    const op = client.releaseSplit({
+      escrowId: 7n,
+      caller,
+      commitments,
+    });
+    assert.strictEqual(op.body.type, "invokeHostFunction");
+    if (op.body.type !== "invokeHostFunction") {
+      throw new Error("Expected invokeHostFunction");
+    }
+    const hf = op.body.invokeHostFunctionOp.hostFunction;
+    assert.strictEqual(hf.type, "hostFunctionTypeInvokeContract");
+    if (hf.type !== "hostFunctionTypeInvokeContract") {
+      throw new Error("Expected hostFunctionTypeInvokeContract");
+    }
+    assert.strictEqual(hf.invokeContract.functionName.toString(), "release_split");
+    assert.strictEqual(hf.invokeContract.args.length, 3);
+
+    // Rejects negative escrowId, invalid caller, 0 legs, >20 legs, bad leg
+    assert.throws(
+      () => client.buildReleaseSplitTx({ escrowId: -1n, caller, commitments }),
+      /escrowId cannot be negative/
+    );
+    assert.throws(
+      () =>
+        client.releaseSplit({
+          escrowId: 1n,
+          caller: "INVALID_CALLER",
+          commitments,
+        }),
+      /Invalid caller address/
+    );
+    assert.throws(
+      () => client.releaseSplit({ escrowId: 1n, caller, commitments: [] }),
+      /at least 1 entry/
+    );
+    assert.throws(
+      () =>
+        client.releaseSplit({
+          escrowId: 1n,
+          caller,
+          commitments: Array.from({ length: 21 }, () => commitments[0]),
+        }),
+      /cannot exceed 20 entries/
+    );
+    assert.throws(
+      () =>
+        client.releaseSplit({
+          escrowId: 1n,
+          caller,
+          commitments: [{ ...commitments[0], amount: 0n }],
+        }),
+      /amount must be greater than zero/
     );
   });
 });

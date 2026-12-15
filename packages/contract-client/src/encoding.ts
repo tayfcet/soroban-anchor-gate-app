@@ -18,6 +18,9 @@
  * - {@link disputeRecordToScVal} / {@link scValToDisputeRecord} — dispute
  *   records (`escrow_id`, `raised_by`, `reason_hash`, shares, optional
  *   resolution metadata, and a `Vec<BytesN<32>>` of evidence hashes).
+ * - {@link disbursementCommitmentToScVal} / {@link scValToDisbursementCommitment}
+ *   and {@link disbursementCommitmentsToScVal} / {@link scValToDisbursementCommitments}
+ *   — split-payout commitment legs (`recipient`, `amount`, `commitment_hash`).
  *
  * Every encoder validates before it serializes:
  *
@@ -62,6 +65,28 @@ const BPS_DENOMINATOR = 10_000;
 
 /** Highest fee the contract's `init` accepts, matching `EscrowGateClient`. */
 const MAX_FEE_BPS = 1_000;
+
+/**
+ * Default SDK upper bound on split disbursement legs per `release_split` call
+ * (`1..=20`). Individual contract deployments may enforce a lower cap (for
+ * example, `10` in the reference Soroban contract).
+ */
+export const MAX_DISBURSEMENT_COMMITMENTS = 20;
+
+/**
+ * A single leg of a split payout encoded as `DisbursementCommitment`.
+ *
+ * Binds an on-chain recipient and positive `i128` amount to a 32-byte
+ * off-chain disbursement commitment digest (`commitmentHashHex`).
+ */
+export interface DisbursementCommitment {
+  /** Stellar account or contract address receiving this payout leg. */
+  recipient: string;
+  /** Positive disbursement amount in the token's smallest unit (`i128`). */
+  amount: bigint;
+  /** Off-chain disbursement instruction commitment, 64 hexadecimal characters. */
+  commitmentHashHex: string;
+}
 
 /** Exactly 32 bytes expressed as 64 hexadecimal characters. */
 const HEX_32_PATTERN = /^[0-9a-fA-F]{64}$/;
@@ -902,4 +927,155 @@ export function scValToDisputeRecord(scVal: xdr.ScVal): DisputeRecord {
     resolvedAt,
     resolutionNote,
   };
+}
+
+/**
+ * Validates that a split-commitment cap is a positive integer.
+ *
+ * @param maxCommitments - Upper bound on commitment entries.
+ * @throws {Error} If `maxCommitments` is not an integer `>= 1`.
+ */
+function assertMaxCommitments(maxCommitments: number): void {
+  if (!Number.isInteger(maxCommitments) || maxCommitments < 1) {
+    throw new Error("maxCommitments must be a positive integer");
+  }
+}
+
+/**
+ * Encodes a {@link DisbursementCommitment} as the contract's
+ * `DisbursementCommitment` struct.
+ *
+ * @param commitment - Split disbursement leg to validate and encode.
+ * @returns The canonical `scvMap` containing `amount`, `commitment_hash`, and
+ *   `recipient`.
+ * @throws {Error} If the recipient StrKey, positive `i128` amount, or 32-byte
+ *   commitment hash is invalid, or if unsupported fields are present.
+ */
+export function disbursementCommitmentToScVal(
+  commitment: DisbursementCommitment
+): xdr.ScVal {
+  const label = "DisbursementCommitment";
+  assertRecord(commitment, label);
+  assertKnownFields(
+    commitment,
+    ["recipient", "amount", "commitmentHashHex"],
+    label
+  );
+
+  const amountScVal = toWideIntScVal(commitment.amount, "i128", "amount");
+  if (commitment.amount <= 0n) {
+    throw new Error("amount must be greater than zero");
+  }
+
+  return structToScVal([
+    ["recipient", toAddressScVal(commitment.recipient, "recipient")],
+    ["amount", amountScVal],
+    [
+      "commitment_hash",
+      toBytesN32ScVal(commitment.commitmentHashHex, "commitmentHashHex"),
+    ],
+  ]);
+}
+
+/**
+ * Decodes a Soroban `DisbursementCommitment` struct into a
+ * {@link DisbursementCommitment}.
+ *
+ * @param scVal - Struct to decode.
+ * @returns The validated disbursement commitment leg.
+ * @throws {Error} If the value is not a struct or any field is malformed or
+ *   non-positive.
+ */
+export function scValToDisbursementCommitment(
+  scVal: xdr.ScVal
+): DisbursementCommitment {
+  const label = "DisbursementCommitment";
+  const fields = structFields(scVal, label);
+
+  const amount = wideIntFromScVal(
+    requireField(fields, "amount", label),
+    "i128",
+    "amount"
+  );
+  if (amount <= 0n) {
+    throw new Error("amount must be greater than zero");
+  }
+
+  return {
+    recipient: addressFromScVal(
+      requireField(fields, "recipient", label),
+      "recipient"
+    ),
+    amount,
+    commitmentHashHex: bytesN32FromScVal(
+      requireField(fields, "commitment_hash", label),
+      "commitment_hash"
+    ),
+  };
+}
+
+/**
+ * Encodes a non-empty list of {@link DisbursementCommitment} entries as a
+ * Soroban `Vec<DisbursementCommitment>`.
+ *
+ * Enforces `1 <= commitments.length <= maxCommitments`. The default cap is
+ * {@link MAX_DISBURSEMENT_COMMITMENTS} (`20`), though specific contract
+ * deployments may enforce a lower limit such as `10`.
+ *
+ * @param commitments - Split payout legs to validate and encode.
+ * @param maxCommitments - Inclusive maximum number of legs allowed. Defaults to
+ *   {@link MAX_DISBURSEMENT_COMMITMENTS}.
+ * @returns A Soroban `scvVec` of encoded commitment structs.
+ * @throws {Error} If `commitments` is not an array, is empty, exceeds
+ *   `maxCommitments`, `maxCommitments` is invalid, or any leg is invalid.
+ */
+export function disbursementCommitmentsToScVal(
+  commitments: readonly DisbursementCommitment[],
+  maxCommitments: number = MAX_DISBURSEMENT_COMMITMENTS
+): xdr.ScVal {
+  assertMaxCommitments(maxCommitments);
+  if (!Array.isArray(commitments)) {
+    throw new Error("commitments must be an array");
+  }
+  if (commitments.length === 0) {
+    throw new Error("commitments must contain at least 1 entry");
+  }
+  if (commitments.length > maxCommitments) {
+    throw new Error(
+      `commitments cannot exceed ${maxCommitments} entries (got ${commitments.length})`
+    );
+  }
+  return xdr.ScVal.scvVec(
+    commitments.map((commitment) => disbursementCommitmentToScVal(commitment))
+  );
+}
+
+/**
+ * Decodes a Soroban `Vec<DisbursementCommitment>` into an array of
+ * {@link DisbursementCommitment} objects.
+ *
+ * @param scVal - Vector `ScVal` to decode.
+ * @param maxCommitments - Inclusive maximum number of legs allowed. Defaults to
+ *   {@link MAX_DISBURSEMENT_COMMITMENTS}.
+ * @returns The validated list of disbursement commitments.
+ * @throws {Error} If the `ScVal` is not a vector, is empty, exceeds
+ *   `maxCommitments`, or contains an invalid commitment struct.
+ */
+export function scValToDisbursementCommitments(
+  scVal: xdr.ScVal,
+  maxCommitments: number = MAX_DISBURSEMENT_COMMITMENTS
+): DisbursementCommitment[] {
+  assertMaxCommitments(maxCommitments);
+  if (!(scVal instanceof xdr.ScVal) || scVal.type !== "scvVec" || !scVal.vec) {
+    throw new Error("DisbursementCommitments must be a Soroban vector ScVal");
+  }
+  if (scVal.vec.length === 0) {
+    throw new Error("commitments must contain at least 1 entry");
+  }
+  if (scVal.vec.length > maxCommitments) {
+    throw new Error(
+      `commitments cannot exceed ${maxCommitments} entries (got ${scVal.vec.length})`
+    );
+  }
+  return scVal.vec.map((item) => scValToDisbursementCommitment(item));
 }

@@ -26,6 +26,31 @@ import { createEscrowEventIterator } from "./events";
 import type { EscrowEvent, WatchEscrowOptions } from "./events";
 import { validateNetworkConfig, validateRpcUrl } from "./config";
 import type { NetworkName } from "./config";
+import { disbursementCommitmentsToScVal } from "./encoding";
+import type { DisbursementCommitment } from "./encoding";
+
+const U64_MAX = (1n << 64n) - 1n;
+
+/**
+ * Validates and encodes a `u64` identifier (such as `escrowId`).
+ *
+ * @param id - Candidate non-negative 64-bit unsigned integer.
+ * @param field - Field name used in error messages.
+ * @returns Encoded Soroban `u64` `ScVal`.
+ * @throws {Error} If `id` is not a `bigint`, is negative, or exceeds `u64`.
+ */
+function toU64IdScVal(id: bigint, field: string = "escrowId"): xdr.ScVal {
+  if (typeof id !== "bigint") {
+    throw new Error(`${field} must be a bigint`);
+  }
+  if (id < 0n) {
+    throw new Error(`${field} cannot be negative`);
+  }
+  if (id > U64_MAX) {
+    throw new Error(`${field} is out of range for u64`);
+  }
+  return nativeToScVal(id, { type: "u64" });
+}
 
 /**
  * Connection and network settings required by {@link EscrowGateClient}.
@@ -74,6 +99,21 @@ export interface ReleaseToAnchorParams {
   caller: string;
   /** Anchor-controlled Stellar account that receives the funds. */
   anchorDisbursementAddress: string;
+}
+
+/**
+ * Arguments for disbursing a funded escrow across multiple bank-account
+ * commitments through `release_split`.
+ */
+export interface ReleaseSplitParams {
+  /** Identifier of the escrow to disburse (`u64`). */
+  escrowId: bigint;
+  /** Stellar account authorized to invoke the split release (payer or admin). */
+  caller: string;
+  /** Non-empty list of payout commitments summing to the distributable amount. */
+  commitments: readonly DisbursementCommitment[];
+  /** Optional cap on commitment legs; defaults to {@link MAX_DISBURSEMENT_COMMITMENTS}. */
+  maxCommitments?: number;
 }
 
 /**
@@ -496,6 +536,46 @@ export class EscrowGateClient {
   }
 
   /**
+   * Builds arguments for the contract's `release_split` method.
+   *
+   * @param params - Escrow identifier, authorized caller, and split payout
+   *   commitments.
+   * @returns ScVal arguments in contract call order: `[escrow_id, caller, commitments]`.
+   * @throws {Error} If `escrowId` is invalid, `caller` is not a valid address,
+   *   or `commitments` fails length or field validation.
+   */
+  public buildReleaseSplitTx(params: ReleaseSplitParams): xdr.ScVal[] {
+    if (!params || typeof params !== "object") {
+      throw new TypeError("ReleaseSplitParams is required");
+    }
+    const escrowIdScVal = toU64IdScVal(params.escrowId, "escrowId");
+    if (
+      typeof params.caller !== "string" ||
+      params.caller.trim() !== params.caller ||
+      !isValidAddress(params.caller)
+    ) {
+      throw new Error(`Invalid caller address: ${String(params.caller)}`);
+    }
+    const commitmentsScVal = disbursementCommitmentsToScVal(
+      params.commitments,
+      params.maxCommitments
+    );
+    return [escrowIdScVal, new Address(params.caller).toScVal(), commitmentsScVal];
+  }
+
+  /**
+   * Builds a Soroban contract invocation operation for `release_split`.
+   *
+   * @param params - Escrow identifier, authorized caller, and split payout
+   *   commitments.
+   * @returns An operation ready to be added to a `TransactionBuilder`.
+   * @throws {Error} If any parameter or commitment fails validation.
+   */
+  public releaseSplit(params: ReleaseSplitParams): xdr.Operation {
+    return this.buildOperation("release_split", this.buildReleaseSplitTx(params));
+  }
+
+  /**
    * Builds arguments for the contract's `refund` method.
    *
    * @param escrowId - Identifier of the escrow to refund.
@@ -605,6 +685,7 @@ export class EscrowGateClient {
       | "init"
       | "create_escrow"
       | "release_to_anchor"
+      | "release_split"
       | "refund"
       | "resolve_dispute"
       | "set_token_whitelist"
