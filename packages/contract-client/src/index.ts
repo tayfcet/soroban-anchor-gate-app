@@ -15,7 +15,6 @@ import {
   Address,
   Contract,
   Operation,
-  StrKey,
   TransactionBuilder,
   nativeToScVal,
   scValToNative,
@@ -26,6 +25,11 @@ import { createEscrowEventIterator } from "./events";
 import type { EscrowEvent, WatchEscrowOptions } from "./events";
 import { validateNetworkConfig, validateRpcUrl } from "./config";
 import type { NetworkName } from "./config";
+import {
+  assertPositiveStroops,
+  isContractId,
+  isStellarAddress,
+} from "./validation";
 
 /**
  * Connection and network settings required by {@link EscrowGateClient}.
@@ -189,7 +193,7 @@ export function validateClientConfig(config: ClientConfig): void {
   if (!config || typeof config !== "object") {
     throw new TypeError("Client configuration is required");
   }
-  if (!config.contractId || !StrKey.isValidContract(config.contractId)) {
+  if (!isContractId(config.contractId)) {
     throw new Error(`Invalid contract ID format: ${config.contractId}`);
   }
   validateRpcUrl(config.rpcUrl);
@@ -209,9 +213,7 @@ export function validateClientConfig(config: ClientConfig): void {
  * @returns `true` when the address has a valid StrKey encoding.
  */
 export function isValidAddress(address: string): boolean {
-  return (
-    StrKey.isValidEd25519PublicKey(address) || StrKey.isValidContract(address)
-  );
+  return isStellarAddress(address);
 }
 
 /**
@@ -440,20 +442,21 @@ export class EscrowGateClient {
    *   not positive, or the profile hash is malformed.
    */
   public buildCreateEscrowTx(params: EscrowCreateParams): xdr.ScVal[] {
-    if (!isValidAddress(params.payer)) {
+    if (!isStellarAddress(params.payer)) {
       throw new Error(`Invalid payer address: ${params.payer}`);
     }
-    if (!isValidAddress(params.beneficiary)) {
+    if (!isStellarAddress(params.beneficiary)) {
       throw new Error(`Invalid beneficiary address: ${params.beneficiary}`);
     }
-    if (!isValidAddress(params.token)) {
+    if (!isStellarAddress(params.token)) {
       throw new Error(`Invalid token address: ${params.token}`);
     }
-    if (params.amount <= 0n) {
-      throw new Error("Amount must be greater than zero");
-    }
+    assertPositiveStroops(params.amount, "Amount");
     validateProfileHashHex(params.profileHashHex);
-    if (params.lockDurationSeconds <= 0n) {
+    if (
+      typeof params.lockDurationSeconds !== "bigint" ||
+      params.lockDurationSeconds <= 0n
+    ) {
       throw new Error("Lock duration must be greater than zero");
     }
 
@@ -709,3 +712,4 @@ export * from "./time";
 export * from "./errors";
 export * from "./batch";
 export * from "./wallets";
+export * from "./validation";

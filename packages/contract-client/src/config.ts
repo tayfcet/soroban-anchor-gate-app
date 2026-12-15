@@ -8,8 +8,9 @@
  * @packageDocumentation
  */
 
-import { Networks, StrKey } from "@stellar/stellar-sdk";
+import { Networks } from "@stellar/stellar-sdk";
 import type { ClientConfig } from "./index";
+import { isContractId } from "./validation";
 
 /** Supported Stellar network identities. Futurenet is a separate network. */
 export type NetworkName = "testnet" | "mainnet" | "standalone";
@@ -146,11 +147,7 @@ export function validateNetworkConfig(
   }
   validateRpcUrl(value.rpcUrl);
 
-  if (
-    value.contractId !== undefined &&
-    (typeof value.contractId !== "string" ||
-      !StrKey.isValidContract(value.contractId))
-  ) {
+  if (value.contractId !== undefined && !isContractId(value.contractId)) {
     throw new TypeError("Network contractId must be a valid Stellar contract ID");
   }
 }
@@ -204,10 +201,7 @@ export function createNetworkConfig<N extends NetworkName>(
     overrides.contractId === undefined
       ? preset.contractId
       : overrides.contractId;
-  if (
-    contractId !== undefined &&
-    (typeof contractId !== "string" || !StrKey.isValidContract(contractId))
-  ) {
+  if (contractId !== undefined && !isContractId(contractId)) {
     throw new TypeError("Network contractId must be a valid Stellar contract ID");
   }
   const config = Object.freeze({
@@ -243,7 +237,7 @@ export function createClientConfig(
   validateNetworkConfig(networkConfig);
   const selectedContractId =
     contractId === undefined ? networkConfig.contractId : contractId;
-  if (!selectedContractId || !StrKey.isValidContract(selectedContractId)) {
+  if (!isContractId(selectedContractId)) {
     throw new Error(
       `A valid contract ID is required for the ${networkConfig.network} network`
     );

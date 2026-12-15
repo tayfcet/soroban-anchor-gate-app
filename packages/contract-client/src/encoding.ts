@@ -41,11 +41,11 @@
 
 import {
   Address,
-  StrKey,
   nativeToScVal,
   scValToNative,
   xdr,
 } from "@stellar/stellar-sdk";
+import { assertStellarAddress } from "./validation";
 
 /** Lifecycle states of an escrow, matching the contract's `EscrowStatus`. */
 export type EscrowStatusName = "Funded" | "Disbursed" | "Refunded" | "Disputed";
@@ -184,22 +184,6 @@ function assertKnownFields(
 }
 
 /**
- * Checks whether a string is a canonical Stellar account or contract address.
- *
- * @param address - Candidate `G...` or `C...` StrKey.
- * @returns `true` when the StrKey is valid and has no surrounding whitespace.
- */
-function isFormattedAddress(address: unknown): address is string {
-  return (
-    typeof address === "string" &&
-    address.trim() === address &&
-    address !== "" &&
-    (StrKey.isValidEd25519PublicKey(address) ||
-      StrKey.isValidContract(address))
-  );
-}
-
-/**
  * Encodes a Stellar address as an `scvAddress`.
  *
  * @param address - `G...` account or `C...` contract address.
@@ -208,9 +192,7 @@ function isFormattedAddress(address: unknown): address is string {
  * @throws {Error} If the address is not a formatted Stellar StrKey.
  */
 function toAddressScVal(address: unknown, field: string): xdr.ScVal {
-  if (!isFormattedAddress(address)) {
-    throw new Error(`${field} must be a formatted Stellar address: ${String(address)}`);
-  }
+  assertStellarAddress(address, field);
   return new Address(address).toScVal();
 }
 
