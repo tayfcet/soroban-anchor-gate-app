@@ -18,6 +18,8 @@
  * - {@link disputeRecordToScVal} / {@link scValToDisputeRecord} — dispute
  *   records (`escrow_id`, `raised_by`, `reason_hash`, shares, optional
  *   resolution metadata, and a `Vec<BytesN<32>>` of evidence hashes).
+ * - {@link anchorStakeToScVal} / {@link scValToAnchorStake} — anchor collateral
+ *   stake records (`token`, `amount`, `staked_at`).
  *
  * Every encoder validates before it serializes:
  *
@@ -62,6 +64,13 @@ const BPS_DENOMINATOR = 10_000;
 
 /** Highest fee the contract's `init` accepts, matching `EscrowGateClient`. */
 const MAX_FEE_BPS = 1_000;
+
+/**
+ * Duration of the anchor stake withdrawal cooldown period in seconds (14 days).
+ *
+ * Matches `COOLDOWN_SECS` (`14 * 24 * 3600`) in `contracts/src/lib.rs`.
+ */
+export const ANCHOR_STAKE_COOLDOWN_SECONDS = 1_209_600n;
 
 /** Exactly 32 bytes expressed as 64 hexadecimal characters. */
 const HEX_32_PATTERN = /^[0-9a-fA-F]{64}$/;
@@ -142,6 +151,20 @@ export interface DisputeRecord {
   resolvedAt?: bigint;
   /** Free-form resolution note (`Option<String>`). */
   resolutionNote?: string;
+}
+
+/**
+ * On-chain collateral stake record for an institutional anchor.
+ *
+ * Mirrors the contract's `AnchorStake` struct (`token`, `amount`, `staked_at`).
+ */
+export interface AnchorStake {
+  /** Token contract address staked as collateral (`G...` or `C...` StrKey). */
+  token: string;
+  /** Current staked token balance in smallest units (`i128 >= 0`). */
+  amount: bigint;
+  /** Unix timestamp, in seconds, when the anchor last staked (`u64`). */
+  stakedAt: bigint;
 }
 
 /**
@@ -902,4 +925,91 @@ export function scValToDisputeRecord(scVal: xdr.ScVal): DisputeRecord {
     resolvedAt,
     resolutionNote,
   };
+}
+
+/**
+ * Encodes an {@link AnchorStake} as the contract's `AnchorStake` struct.
+ *
+ * Validates that `token` is a formatted Stellar StrKey, `amount` is a
+ * non-negative `i128` bigint, and `stakedAt` is a `u64` bigint. Emits fields
+ * sorted lexicographically (`amount`, `staked_at`, `token`).
+ *
+ * @param stake - Anchor collateral stake record to validate and encode.
+ * @returns Canonical Soroban `scvMap` matching the contract's `AnchorStake`.
+ * @throws {Error} If any field is invalid, negative, out of range, or unknown.
+ */
+export function anchorStakeToScVal(stake: AnchorStake): xdr.ScVal {
+  const label = "AnchorStake";
+  assertRecord(stake, label);
+  assertKnownFields(stake, ["token", "amount", "stakedAt"], label);
+
+  const amountScVal = toWideIntScVal(stake.amount, "i128", "amount");
+  if (stake.amount < 0n) {
+    throw new Error("amount cannot be negative");
+  }
+
+  return structToScVal([
+    ["amount", amountScVal],
+    ["staked_at", toWideIntScVal(stake.stakedAt, "u64", "stakedAt")],
+    ["token", toAddressScVal(stake.token, "token")],
+  ]);
+}
+
+/**
+ * Decodes the contract's `AnchorStake` struct into a validated {@link AnchorStake}.
+ *
+ * @param scVal - Soroban struct returned by `get_anchor_stake`.
+ * @returns Decoded token address, staked amount, and timestamp.
+ * @throws {Error} If the ScVal is malformed or has a negative amount.
+ */
+export function scValToAnchorStake(scVal: xdr.ScVal): AnchorStake {
+  const label = "AnchorStake";
+  const fields = structFields(scVal, label);
+
+  const amount = wideIntFromScVal(
+    requireField(fields, "amount", label),
+    "i128",
+    "amount"
+  );
+  if (amount < 0n) {
+    throw new Error("amount cannot be negative");
+  }
+
+  return {
+    token: addressFromScVal(requireField(fields, "token", label), "token"),
+    amount,
+    stakedAt: wideIntFromScVal(
+      requireField(fields, "staked_at", label),
+      "u64",
+      "staked_at"
+    ),
+  };
+}
+
+/**
+ * Computes the remaining seconds before an anchor stake satisfies the 14-day cooldown.
+ *
+ * Returns `0n` once `nowSeconds >= stakedAt + ANCHOR_STAKE_COOLDOWN_SECONDS`.
+ *
+ * @param stakedAt - Unix timestamp when the stake was deposited (`u64` bigint).
+ * @param nowSeconds - Current Unix timestamp in seconds (`u64` bigint).
+ * @returns Remaining cooldown duration in seconds (`0n` when ready to unstake).
+ * @throws {Error} If either timestamp is not a valid `u64` bigint.
+ */
+export function getAnchorStakeCooldownRemaining(
+  stakedAt: bigint,
+  nowSeconds: bigint
+): bigint {
+  if (typeof stakedAt !== "bigint" || stakedAt < 0n || stakedAt > U64_MAX) {
+    throw new Error("stakedAt must be a non-negative u64 bigint");
+  }
+  if (
+    typeof nowSeconds !== "bigint" ||
+    nowSeconds < 0n ||
+    nowSeconds > U64_MAX
+  ) {
+    throw new Error("nowSeconds must be a non-negative u64 bigint");
+  }
+  const cooldownEnd = stakedAt + ANCHOR_STAKE_COOLDOWN_SECONDS;
+  return nowSeconds >= cooldownEnd ? 0n : cooldownEnd - nowSeconds;
 }

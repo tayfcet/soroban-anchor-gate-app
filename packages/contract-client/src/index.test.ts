@@ -1,9 +1,12 @@
 import assert from "node:assert";
 import { test, describe } from "node:test";
 import {
+  ANCHOR_STAKE_COOLDOWN_SECONDS,
+  ContractError,
   EscrowGateClient,
   EscrowContractState,
   EscrowError,
+  anchorStakeToScVal,
   computeProfileHash,
   disputeRecordToScVal,
   escrowToScVal,
@@ -11,8 +14,10 @@ import {
   formatTokenAmount,
   fromStroops,
   getAnchorExchangeQuote,
+  getAnchorStakeCooldownRemaining,
   isValidAddress,
   parseTokenAmount,
+  scValToAnchorStake,
   scValToDisputeRecord,
   scValToEscrow,
   scValToFeeConfig,
@@ -22,7 +27,10 @@ import {
 } from "./index";
 import {
   Keypair,
+  SorobanDataBuilder,
+  Transaction,
   nativeToScVal,
+  rpc,
   scValToNative,
   xdr,
 } from "@stellar/stellar-sdk";
@@ -1065,6 +1073,269 @@ describe("Soroban struct encoding (Escrow, FeeConfig, DisputeRecord)", () => {
           )
         ),
       /resolution_note could not be decoded as UTF-8 text/
+    );
+  });
+});
+
+describe("Anchor collateral staking SDK helpers", () => {
+  const contractId =
+    "CBIHLECKLMXYK6FPHSGGVYF6AHNFRHR3T5EIFIS3PFQDFKDQWNR25PHT";
+  const clientConfig = {
+    contractId,
+    rpcUrl: "https://soroban-testnet.stellar.org",
+    networkPassphrase: "Test SDF Network ; September 2015",
+  };
+  const caller = Keypair.random().publicKey();
+  const anchor = Keypair.random().publicKey();
+  const slashRecipient = Keypair.random().publicKey();
+  const token =
+    "CDLZFC3SYJYDZT7K67VZ75HPJVIEUVNIXF47ZG2FB2RMQQVU2HHGCYSC";
+
+  test("ANCHOR_STAKE_COOLDOWN_SECONDS and getAnchorStakeCooldownRemaining match 14-day contract rule", () => {
+    assert.strictEqual(ANCHOR_STAKE_COOLDOWN_SECONDS, 1_209_600n);
+    const stakedAt = 1_700_000_000n;
+
+    assert.strictEqual(
+      getAnchorStakeCooldownRemaining(stakedAt, stakedAt),
+      1_209_600n
+    );
+    assert.strictEqual(
+      getAnchorStakeCooldownRemaining(stakedAt, stakedAt + 1_200_000n),
+      9_600n
+    );
+    assert.strictEqual(
+      getAnchorStakeCooldownRemaining(stakedAt, stakedAt + 1_209_600n),
+      0n
+    );
+    assert.strictEqual(
+      getAnchorStakeCooldownRemaining(stakedAt, stakedAt + 2_000_000n),
+      0n
+    );
+
+    assert.throws(
+      () => getAnchorStakeCooldownRemaining(-1n, stakedAt),
+      /stakedAt must be a non-negative u64 bigint/
+    );
+    assert.throws(
+      () => getAnchorStakeCooldownRemaining(stakedAt, -5n),
+      /nowSeconds must be a non-negative u64 bigint/
+    );
+  });
+
+  test("anchorStakeToScVal and scValToAnchorStake round-trip canonical ScVal", () => {
+    const stake = {
+      token,
+      amount: 50_000_000n,
+      stakedAt: 1_700_000_500n,
+    };
+    const encoded = anchorStakeToScVal(stake);
+    const fields = structFields(encoded);
+    assert.deepStrictEqual([...fields.keys()], ["amount", "staked_at", "token"]);
+    assert.strictEqual(fields.get("amount")!.type, "scvI128");
+    assert.strictEqual(fields.get("staked_at")!.type, "scvU64");
+    assert.strictEqual(fields.get("token")!.type, "scvAddress");
+    assert.deepStrictEqual(scValToAnchorStake(encoded), stake);
+
+    // Zero balance after a full slash stays decodable.
+    const zeroed = { ...stake, amount: 0n };
+    assert.deepStrictEqual(scValToAnchorStake(anchorStakeToScVal(zeroed)), zeroed);
+
+    assert.throws(
+      () => anchorStakeToScVal({ ...stake, amount: -1n }),
+      /amount cannot be negative/
+    );
+    assert.throws(
+      () => anchorStakeToScVal({ ...stake, token: "BAD_TOKEN" }),
+      /token must be a formatted Stellar address/
+    );
+    assert.throws(
+      () =>
+        anchorStakeToScVal({
+          ...stake,
+          extra: 1,
+        } as unknown as typeof stake),
+      /unsupported field\(s\): extra/
+    );
+    assert.throws(
+      () =>
+        scValToAnchorStake(
+          withField(encoded, "amount", nativeToScVal(-5n, { type: "i128" }))
+        ),
+      /amount cannot be negative/
+    );
+  });
+
+  test("anchorStake, anchorUnstake, and slashAnchorStake encode arguments and operations", () => {
+    const client = new EscrowGateClient(clientConfig);
+
+    const stakeArgs = client.buildAnchorStakeTx({
+      anchor,
+      token,
+      amount: 1_000_000n,
+    });
+    assert.strictEqual(stakeArgs.length, 3);
+    assert.strictEqual(scValToNative(stakeArgs[0]), anchor);
+    assert.strictEqual(scValToNative(stakeArgs[1]), token);
+    assert.strictEqual(scValToNative(stakeArgs[2]), 1_000_000n);
+    const stakeOp = client.anchorStake({
+      anchor,
+      token,
+      amount: 1_000_000n,
+    });
+    assert.strictEqual(stakeOp.body.type, "invokeHostFunction");
+    assert.strictEqual(
+      stakeOp.toXDR("base64"),
+      client.buildOperation("anchor_stake", stakeArgs).toXDR("base64")
+    );
+
+    const unstakeArgs = client.buildAnchorUnstakeTx({ anchor, token });
+    assert.strictEqual(unstakeArgs.length, 2);
+    assert.strictEqual(scValToNative(unstakeArgs[0]), anchor);
+    assert.strictEqual(scValToNative(unstakeArgs[1]), token);
+    const unstakeOp = client.anchorUnstake({ anchor, token });
+    assert.strictEqual(unstakeOp.body.type, "invokeHostFunction");
+    assert.strictEqual(
+      unstakeOp.toXDR("base64"),
+      client.buildOperation("anchor_unstake", unstakeArgs).toXDR("base64")
+    );
+
+    const slashArgs = client.buildSlashAnchorStakeTx({
+      caller,
+      anchor,
+      slashAmount: 250_000n,
+      token,
+      slashRecipient,
+    });
+    assert.strictEqual(slashArgs.length, 5);
+    assert.strictEqual(scValToNative(slashArgs[0]), caller);
+    assert.strictEqual(scValToNative(slashArgs[1]), anchor);
+    assert.strictEqual(scValToNative(slashArgs[2]), 250_000n);
+    assert.strictEqual(scValToNative(slashArgs[3]), token);
+    assert.strictEqual(scValToNative(slashArgs[4]), slashRecipient);
+    const slashOp = client.slashAnchorStake({
+      caller,
+      anchor,
+      slashAmount: 250_000n,
+      token,
+      slashRecipient,
+    });
+    assert.strictEqual(slashOp.body.type, "invokeHostFunction");
+    assert.strictEqual(
+      slashOp.toXDR("base64"),
+      client.buildOperation("slash_anchor_stake", slashArgs).toXDR("base64")
+    );
+
+    assert.throws(
+      () => client.buildAnchorStakeTx({ anchor: "BAD", token, amount: 1n }),
+      /Invalid anchor address/
+    );
+    assert.throws(
+      () => client.buildAnchorStakeTx({ anchor, token, amount: 0n }),
+      /Amount must be greater than zero/
+    );
+    assert.throws(
+      () => client.buildAnchorStakeTx({ anchor, token, amount: 1n << 127n }),
+      /exceeds i128 maximum/
+    );
+    assert.throws(
+      () => client.buildAnchorUnstakeTx({ anchor, token: "BAD" }),
+      /Invalid token address/
+    );
+    assert.throws(
+      () =>
+        client.buildSlashAnchorStakeTx({
+          caller,
+          anchor,
+          slashAmount: 0n,
+          token,
+          slashRecipient,
+        }),
+      /slashAmount must be greater than zero/
+    );
+    assert.throws(
+      () =>
+        client.buildSlashAnchorStakeTx({
+          caller,
+          anchor,
+          slashAmount: 10n,
+          token,
+          slashRecipient: "BAD",
+        }),
+      /Invalid slashRecipient address/
+    );
+  });
+
+  test("getAnchorStake simulates query, decodes AnchorStake, and parses NoStakeFound", async () => {
+    const client = new EscrowGateClient(clientConfig);
+    const stake = {
+      token,
+      amount: 7_500_000n,
+      stakedAt: 1_750_000_000n,
+    };
+
+    const getArgs = client.buildGetAnchorStakeTx(anchor);
+    assert.strictEqual(getArgs.length, 1);
+    assert.strictEqual(scValToNative(getArgs[0]), anchor);
+
+    let capturedTx: Transaction | undefined;
+    const okServer: Pick<rpc.Server, "simulateTransaction"> = {
+      simulateTransaction: async (tx: Transaction) => {
+        capturedTx = tx;
+        return {
+          id: "sim-stake-ok",
+          latestLedger: 200,
+          events: [],
+          _parsed: true,
+          minResourceFee: "100",
+          transactionData: new SorobanDataBuilder(),
+          result: {
+            auth: [],
+            retval: anchorStakeToScVal(stake),
+          },
+        } as unknown as rpc.Api.SimulateTransactionResponse;
+      },
+    };
+
+    const decoded = await client.getAnchorStake(anchor, {
+      server: okServer,
+      sourceAccount: caller,
+    });
+    assert.deepStrictEqual(decoded, stake);
+    assert.ok(capturedTx);
+    assert.strictEqual(capturedTx.source, caller);
+
+    const noStakeServer: Pick<rpc.Server, "simulateTransaction"> = {
+      simulateTransaction: async () =>
+        ({
+          id: "sim-stake-err",
+          latestLedger: 200,
+          events: [],
+          _parsed: true,
+          error: "HostError: Error(Contract, #38)",
+        }) as unknown as rpc.Api.SimulateTransactionResponse,
+    };
+
+    await assert.rejects(
+      client.getAnchorStake(anchor, { server: noStakeServer }),
+      (caught: unknown) => {
+        assert.ok(caught instanceof ContractError);
+        assert.strictEqual(caught.code, 38);
+        assert.strictEqual(caught.contractId, contractId);
+        return true;
+      }
+    );
+
+    assert.throws(
+      () => client.buildGetAnchorStakeTx("BAD_ANCHOR"),
+      /Invalid anchor address/
+    );
+    await assert.rejects(
+      client.getAnchorStake("BAD_ANCHOR", { server: okServer }),
+      /Invalid anchor address/
+    );
+    await assert.rejects(
+      client.getAnchorStake(anchor, { server: okServer, sourceAccount: "BAD" }),
+      /Invalid sourceAccount address/
     );
   });
 });

@@ -14,7 +14,9 @@ import {
   Account,
   Address,
   Contract,
+  Keypair,
   Operation,
+  rpc,
   StrKey,
   TransactionBuilder,
   nativeToScVal,
@@ -26,6 +28,9 @@ import { createEscrowEventIterator } from "./events";
 import type { EscrowEvent, WatchEscrowOptions } from "./events";
 import { validateNetworkConfig, validateRpcUrl } from "./config";
 import type { NetworkName } from "./config";
+import { scValToAnchorStake } from "./encoding";
+import type { AnchorStake } from "./encoding";
+import { parseContractError } from "./errors";
 
 /**
  * Connection and network settings required by {@link EscrowGateClient}.
@@ -167,6 +172,54 @@ export interface EscrowRecordView {
   status: EscrowContractState;
   /** Unix timestamp, in seconds, when the escrow becomes refundable. */
   unlockTimestamp: bigint;
+}
+
+/**
+ * Arguments for staking anchor collateral via `anchor_stake`.
+ */
+export interface AnchorStakeParams {
+  /** Anchor Stellar address (`G...` or `C...`) depositing collateral. */
+  anchor: string;
+  /** Token contract address staked as collateral. */
+  token: string;
+  /** Positive token amount in smallest units (`i128 > 0`). */
+  amount: bigint;
+}
+
+/**
+ * Arguments for withdrawing staked anchor collateral via `anchor_unstake`.
+ */
+export interface AnchorUnstakeParams {
+  /** Anchor Stellar address (`G...` or `C...`) withdrawing collateral. */
+  anchor: string;
+  /** Token contract address bound to the anchor's stake. */
+  token: string;
+}
+
+/**
+ * Arguments for slashing an anchor's collateral stake via `slash_anchor_stake`.
+ */
+export interface SlashAnchorStakeParams {
+  /** Admin Stellar address (`G...` or `C...`) authorizing the slash. */
+  caller: string;
+  /** Anchor Stellar address (`G...` or `C...`) whose stake is slashed. */
+  anchor: string;
+  /** Positive token amount to slash in smallest units (`i128 > 0`). */
+  slashAmount: bigint;
+  /** Token contract address bound to the anchor's stake. */
+  token: string;
+  /** Stellar address receiving the slashed collateral. */
+  slashRecipient: string;
+}
+
+/**
+ * Options for reading an anchor's collateral stake via {@link EscrowGateClient.getAnchorStake}.
+ */
+export interface GetAnchorStakeOptions {
+  /** Injectable Soroban RPC server, primarily for tests or custom transports. */
+  server?: Pick<rpc.Server, "simulateTransaction">;
+  /** Optional `G...` source account used when building the read-only simulation transaction. */
+  sourceAccount?: string;
 }
 
 /**
@@ -594,6 +647,251 @@ export class EscrowGateClient {
   }
 
   /**
+   * Builds arguments for the contract's `anchor_stake` method.
+   *
+   * @param params - Anchor address, collateral token address, and positive amount.
+   * @returns ScVal arguments in contract call order (`anchor`, `token`, `amount`).
+   * @throws {Error} If any address is invalid or `amount` is not a positive `i128` bigint.
+   */
+  public buildAnchorStakeTx(params: AnchorStakeParams): xdr.ScVal[] {
+    if (params === null || typeof params !== "object" || Array.isArray(params)) {
+      throw new TypeError("AnchorStakeParams must be an object");
+    }
+    if (
+      typeof params.anchor !== "string" ||
+      params.anchor.trim() !== params.anchor ||
+      !isValidAddress(params.anchor)
+    ) {
+      throw new Error(`Invalid anchor address: ${String(params.anchor)}`);
+    }
+    if (
+      typeof params.token !== "string" ||
+      params.token.trim() !== params.token ||
+      !isValidAddress(params.token)
+    ) {
+      throw new Error(`Invalid token address: ${String(params.token)}`);
+    }
+    if (typeof params.amount !== "bigint") {
+      throw new Error("amount must be a bigint");
+    }
+    if (params.amount <= 0n) {
+      throw new Error("Amount must be greater than zero");
+    }
+    if (params.amount > (1n << 127n) - 1n) {
+      throw new Error(`amount exceeds i128 maximum: ${params.amount}`);
+    }
+    return [
+      new Address(params.anchor).toScVal(),
+      new Address(params.token).toScVal(),
+      nativeToScVal(params.amount, { type: "i128" }),
+    ];
+  }
+
+  /**
+   * Builds an invocation operation for `anchor_stake`.
+   *
+   * @param params - Anchor address, collateral token address, and positive amount.
+   * @returns An operation ready to be added to a `TransactionBuilder`.
+   * @throws {Error} If any parameter fails validation.
+   */
+  public anchorStake(params: AnchorStakeParams): xdr.Operation {
+    return this.buildOperation("anchor_stake", this.buildAnchorStakeTx(params));
+  }
+
+  /**
+   * Builds arguments for the contract's `anchor_unstake` method.
+   *
+   * @param params - Anchor address and collateral token address.
+   * @returns ScVal arguments in contract call order (`anchor`, `token`).
+   * @throws {Error} If either address is invalid.
+   */
+  public buildAnchorUnstakeTx(params: AnchorUnstakeParams): xdr.ScVal[] {
+    if (params === null || typeof params !== "object" || Array.isArray(params)) {
+      throw new TypeError("AnchorUnstakeParams must be an object");
+    }
+    if (
+      typeof params.anchor !== "string" ||
+      params.anchor.trim() !== params.anchor ||
+      !isValidAddress(params.anchor)
+    ) {
+      throw new Error(`Invalid anchor address: ${String(params.anchor)}`);
+    }
+    if (
+      typeof params.token !== "string" ||
+      params.token.trim() !== params.token ||
+      !isValidAddress(params.token)
+    ) {
+      throw new Error(`Invalid token address: ${String(params.token)}`);
+    }
+    return [
+      new Address(params.anchor).toScVal(),
+      new Address(params.token).toScVal(),
+    ];
+  }
+
+  /**
+   * Builds an invocation operation for `anchor_unstake`.
+   *
+   * @param params - Anchor address and collateral token address.
+   * @returns An operation ready to be added to a `TransactionBuilder`.
+   * @throws {Error} If any parameter fails validation.
+   */
+  public anchorUnstake(params: AnchorUnstakeParams): xdr.Operation {
+    return this.buildOperation(
+      "anchor_unstake",
+      this.buildAnchorUnstakeTx(params)
+    );
+  }
+
+  /**
+   * Builds arguments for the contract's `slash_anchor_stake` method.
+   *
+   * @param params - Admin caller, anchor address, positive slash amount, token, and recipient.
+   * @returns ScVal arguments in contract call order (`caller`, `anchor`, `slash_amount`, `token`, `slash_recipient`).
+   * @throws {Error} If any address is invalid or `slashAmount` is not a positive `i128` bigint.
+   */
+  public buildSlashAnchorStakeTx(params: SlashAnchorStakeParams): xdr.ScVal[] {
+    if (params === null || typeof params !== "object" || Array.isArray(params)) {
+      throw new TypeError("SlashAnchorStakeParams must be an object");
+    }
+    if (
+      typeof params.caller !== "string" ||
+      params.caller.trim() !== params.caller ||
+      !isValidAddress(params.caller)
+    ) {
+      throw new Error(`Invalid caller address: ${String(params.caller)}`);
+    }
+    if (
+      typeof params.anchor !== "string" ||
+      params.anchor.trim() !== params.anchor ||
+      !isValidAddress(params.anchor)
+    ) {
+      throw new Error(`Invalid anchor address: ${String(params.anchor)}`);
+    }
+    if (typeof params.slashAmount !== "bigint") {
+      throw new Error("slashAmount must be a bigint");
+    }
+    if (params.slashAmount <= 0n) {
+      throw new Error("slashAmount must be greater than zero");
+    }
+    if (params.slashAmount > (1n << 127n) - 1n) {
+      throw new Error(`slashAmount exceeds i128 maximum: ${params.slashAmount}`);
+    }
+    if (
+      typeof params.token !== "string" ||
+      params.token.trim() !== params.token ||
+      !isValidAddress(params.token)
+    ) {
+      throw new Error(`Invalid token address: ${String(params.token)}`);
+    }
+    if (
+      typeof params.slashRecipient !== "string" ||
+      params.slashRecipient.trim() !== params.slashRecipient ||
+      !isValidAddress(params.slashRecipient)
+    ) {
+      throw new Error(
+        `Invalid slashRecipient address: ${String(params.slashRecipient)}`
+      );
+    }
+    return [
+      new Address(params.caller).toScVal(),
+      new Address(params.anchor).toScVal(),
+      nativeToScVal(params.slashAmount, { type: "i128" }),
+      new Address(params.token).toScVal(),
+      new Address(params.slashRecipient).toScVal(),
+    ];
+  }
+
+  /**
+   * Builds an invocation operation for `slash_anchor_stake`.
+   *
+   * @param params - Admin caller, anchor address, positive slash amount, token, and recipient.
+   * @returns An operation ready to be added to a `TransactionBuilder`.
+   * @throws {Error} If any parameter fails validation.
+   */
+  public slashAnchorStake(params: SlashAnchorStakeParams): xdr.Operation {
+    return this.buildOperation(
+      "slash_anchor_stake",
+      this.buildSlashAnchorStakeTx(params)
+    );
+  }
+
+  /**
+   * Builds arguments for the contract's `get_anchor_stake` query.
+   *
+   * @param anchor - Anchor Stellar address (`G...` or `C...`) to query.
+   * @returns ScVal arguments containing `anchor`.
+   * @throws {Error} If `anchor` is not a valid Stellar address.
+   */
+  public buildGetAnchorStakeTx(anchor: string): xdr.ScVal[] {
+    if (
+      typeof anchor !== "string" ||
+      anchor.trim() !== anchor ||
+      !isValidAddress(anchor)
+    ) {
+      throw new Error(`Invalid anchor address: ${String(anchor)}`);
+    }
+    return [new Address(anchor).toScVal()];
+  }
+
+  /**
+   * Queries the collateral stake record for `anchor` via Soroban RPC simulation.
+   *
+   * @param anchor - Anchor Stellar address (`G...` or `C...`) to inspect.
+   * @param options - Optional injectable RPC server and source account override.
+   * @returns Decoded {@link AnchorStake} collateral record.
+   * @throws {ContractError} When the contract rejects the lookup (for example `NoStakeFound`).
+   * @throws {Error} When inputs are invalid or the RPC simulation returns no result.
+   */
+  public async getAnchorStake(
+    anchor: string,
+    options: GetAnchorStakeOptions = {}
+  ): Promise<AnchorStake> {
+    if (options === null || typeof options !== "object" || Array.isArray(options)) {
+      throw new TypeError("options must be an object");
+    }
+    const sourceAccount = options.sourceAccount ?? Keypair.random().publicKey();
+    if (
+      typeof sourceAccount !== "string" ||
+      sourceAccount.trim() !== sourceAccount ||
+      !StrKey.isValidEd25519PublicKey(sourceAccount)
+    ) {
+      throw new Error(`Invalid sourceAccount address: ${String(sourceAccount)}`);
+    }
+
+    const args = this.buildGetAnchorStakeTx(anchor);
+    const transaction = new TransactionBuilder(new Account(sourceAccount, "0"), {
+      fee: "100",
+      networkPassphrase: this.config.networkPassphrase,
+    })
+      .addOperation(this.buildOperation("get_anchor_stake", args))
+      .setTimeout(30)
+      .build();
+
+    const server =
+      options.server ??
+      new rpc.Server(this.config.rpcUrl, {
+        allowHttp: this.config.rpcUrl.startsWith("http://"),
+      });
+    const response = await server.simulateTransaction(transaction);
+    if (rpc.Api.isSimulationError(response)) {
+      const contractError = parseContractError(response, {
+        contractId: this.config.contractId,
+      });
+      if (contractError) {
+        throw contractError;
+      }
+      throw new Error(`get_anchor_stake simulation failed: ${response.error}`);
+    }
+
+    const retval = "result" in response ? response.result?.retval : undefined;
+    if (!retval) {
+      throw new Error("get_anchor_stake simulation returned no result");
+    }
+    return scValToAnchorStake(retval);
+  }
+
+  /**
    * Creates a Soroban contract invocation operation for a supported method.
    *
    * @param method - Contract method name to invoke.
@@ -613,7 +911,11 @@ export class EscrowGateClient {
       | "get_counter"
       | "get_admin"
       | "get_treasury"
-      | "get_fee_bps",
+      | "get_fee_bps"
+      | "anchor_stake"
+      | "anchor_unstake"
+      | "slash_anchor_stake"
+      | "get_anchor_stake",
     args: xdr.ScVal[]
   ): xdr.Operation {
     return this.contract.call(method, ...args);
