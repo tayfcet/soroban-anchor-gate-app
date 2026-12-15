@@ -1,11 +1,14 @@
 import assert from "node:assert";
 import { test, describe } from "node:test";
 import {
+  ContractError,
   EscrowGateClient,
   EscrowContractState,
   EscrowError,
+  MAX_ESCROW_PAGE_SIZE,
   computeProfileHash,
   disputeRecordToScVal,
+  escrowEntryToScVal,
   escrowToScVal,
   feeConfigToScVal,
   formatTokenAmount,
@@ -15,14 +18,20 @@ import {
   parseTokenAmount,
   scValToDisputeRecord,
   scValToEscrow,
+  scValToEscrowEntries,
+  scValToEscrowEntry,
   scValToFeeConfig,
   toStroops,
   validateClientConfig,
   validateProfileHashHex,
 } from "./index";
+import type { EscrowEntry } from "./index";
 import {
   Keypair,
+  SorobanDataBuilder,
+  Transaction,
   nativeToScVal,
+  rpc,
   scValToNative,
   xdr,
 } from "@stellar/stellar-sdk";
@@ -1065,6 +1074,306 @@ describe("Soroban struct encoding (Escrow, FeeConfig, DisputeRecord)", () => {
           )
         ),
       /resolution_note could not be decoded as UTF-8 text/
+    );
+  });
+});
+
+describe("Paginated escrow reader (getEscrowsPaginated & iterateAllEscrows)", () => {
+  const contractId =
+    "CBIHLECKLMXYK6FPHSGGVYF6AHNFRHR3T5EIFIS3PFQDFKDQWNR25PHT";
+  const clientConfig = {
+    contractId,
+    rpcUrl: "https://soroban-testnet.stellar.org",
+    networkPassphrase: "Test SDF Network ; September 2015",
+  };
+  const payer = Keypair.random().publicKey();
+  const beneficiary = Keypair.random().publicKey();
+  const token = Keypair.random().publicKey();
+  const profileHashHex = "ab".repeat(32);
+
+  function sampleEntry(escrowId: bigint, amount = 10_000n): EscrowEntry {
+    return {
+      escrowId,
+      record: {
+        payer,
+        beneficiary,
+        token,
+        amount: amount + escrowId,
+        profileHashHex,
+        status: "Funded",
+        unlockTimestamp: 1_760_000_000n + escrowId,
+      },
+    };
+  }
+
+  function simResponse(
+    entries: EscrowEntry[]
+  ): rpc.Api.SimulateTransactionResponse {
+    return {
+      id: "sim-page",
+      latestLedger: 300,
+      events: [],
+      _parsed: true,
+      minResourceFee: "100",
+      transactionData: new SorobanDataBuilder(),
+      result: {
+        auth: [],
+        retval: xdr.ScVal.scvVec(
+          entries.map((entry) => escrowEntryToScVal(entry))
+        ),
+      },
+    } as unknown as rpc.Api.SimulateTransactionResponse;
+  }
+
+  function decodePaginatedArgs(
+    tx: Transaction
+  ): { startId: bigint; limit: number } {
+    const op = tx.operations[0];
+    assert.strictEqual(op.type, "invokeHostFunction");
+    if (op.func.type !== "hostFunctionTypeInvokeContract") {
+      throw new Error(`Expected invokeContract host function, got ${op.func.type}`);
+    }
+    const args = op.func.invokeContract.args;
+    return {
+      startId: scValToNative(args[0]) as bigint,
+      limit: scValToNative(args[1]) as number,
+    };
+  }
+
+  test("escrowEntryToScVal, scValToEscrowEntry, and scValToEscrowEntries round-trip", () => {
+    const entries = [sampleEntry(1n), sampleEntry(2n)];
+    const single = escrowEntryToScVal(entries[0]);
+    const fields = structFields(single);
+    assert.deepStrictEqual([...fields.keys()], ["escrow_id", "record"]);
+    assert.strictEqual(fields.get("escrow_id")!.type, "scvU64");
+    assert.strictEqual(fields.get("record")!.type, "scvMap");
+    assert.deepStrictEqual(scValToEscrowEntry(single), entries[0]);
+
+    const vec = xdr.ScVal.scvVec(
+      entries.map((entry) => escrowEntryToScVal(entry))
+    );
+    assert.deepStrictEqual(scValToEscrowEntries(vec), entries);
+    assert.deepStrictEqual(scValToEscrowEntries(xdr.ScVal.scvVec([])), []);
+
+    assert.throws(
+      () => scValToEscrowEntries(nativeToScVal("not-a-vec")),
+      /must be a Soroban vector ScVal/
+    );
+    assert.throws(
+      () =>
+        escrowEntryToScVal({
+          ...entries[0],
+          extra: 1,
+        } as unknown as EscrowEntry),
+      /unsupported field\(s\): extra/
+    );
+  });
+
+  test("buildGetEscrowsPaginatedTx encodes args and enforces MAX_ESCROW_PAGE_SIZE", () => {
+    assert.strictEqual(MAX_ESCROW_PAGE_SIZE, 50);
+    const client = new EscrowGateClient(clientConfig);
+
+    const args = client.buildGetEscrowsPaginatedTx(1n, 50);
+    assert.strictEqual(args.length, 2);
+    assert.strictEqual(scValToNative(args[0]), 1n);
+    assert.strictEqual(scValToNative(args[1]), 50);
+
+    const op = client.buildOperation("get_escrows_paginated", args);
+    assert.strictEqual(op.body.type, "invokeHostFunction");
+
+    assert.throws(
+      () => client.buildGetEscrowsPaginatedTx(-1n, 10),
+      /startId cannot be negative/
+    );
+    assert.throws(
+      () => client.buildGetEscrowsPaginatedTx(1n, 0),
+      /between 1 and 50/
+    );
+    assert.throws(
+      () => client.buildGetEscrowsPaginatedTx(1n, 51),
+      /between 1 and 50/
+    );
+    assert.throws(
+      () => client.buildGetEscrowsPaginatedTx(1n, 2.5),
+      /between 1 and 50/
+    );
+  });
+
+  test("getEscrowsPaginated queries mock RPC and maps simulation failures", async () => {
+    const client = new EscrowGateClient(clientConfig);
+    const expected = [sampleEntry(3n), sampleEntry(4n)];
+    let observedArgs: { startId: bigint; limit: number } | undefined;
+
+    const okServer: Pick<rpc.Server, "simulateTransaction"> = {
+      simulateTransaction: async (tx: Transaction) => {
+        observedArgs = decodePaginatedArgs(tx);
+        return simResponse(expected);
+      },
+    };
+
+    const page = await client.getEscrowsPaginated(3n, 2, {
+      server: okServer,
+      sourceAccount: payer,
+    });
+    assert.deepStrictEqual(page, expected);
+    assert.deepStrictEqual(observedArgs, { startId: 3n, limit: 2 });
+
+    const errServer: Pick<rpc.Server, "simulateTransaction"> = {
+      simulateTransaction: async () =>
+        ({
+          id: "sim-page-err",
+          latestLedger: 300,
+          events: [],
+          _parsed: true,
+          error: "HostError: Error(Contract, #1)",
+        }) as unknown as rpc.Api.SimulateTransactionResponse,
+    };
+
+    await assert.rejects(
+      client.getEscrowsPaginated(1n, 10, { server: errServer }),
+      (caught: unknown) => {
+        assert.ok(caught instanceof ContractError);
+        assert.strictEqual(caught.code, 1);
+        return true;
+      }
+    );
+  });
+
+  test("iterateAllEscrows handles multi-page, empty, exact page size, custom startId, and early break", async () => {
+    const client = new EscrowGateClient(clientConfig);
+
+    // 1. Multi-page (5 items, pageSize 2 -> 2 + 2 + 1)
+    const allFive = [1n, 2n, 3n, 4n, 5n].map((id) => sampleEntry(id));
+    const multiCalls: Array<{ startId: bigint; limit: number }> = [];
+    const multiServer: Pick<rpc.Server, "simulateTransaction"> = {
+      simulateTransaction: async (tx: Transaction) => {
+        const { startId, limit } = decodePaginatedArgs(tx);
+        multiCalls.push({ startId, limit });
+        const slice = allFive.filter(
+          (entry) =>
+            entry.escrowId >= startId &&
+            entry.escrowId < startId + BigInt(limit)
+        );
+        return simResponse(slice);
+      },
+    };
+
+    const collectedMulti: EscrowEntry[] = [];
+    for await (const entry of client.iterateAllEscrows(2, {
+      server: multiServer,
+    })) {
+      collectedMulti.push(entry);
+    }
+    assert.deepStrictEqual(collectedMulti, allFive);
+    assert.deepStrictEqual(multiCalls, [
+      { startId: 1n, limit: 2 },
+      { startId: 3n, limit: 2 },
+      { startId: 5n, limit: 2 },
+    ]);
+
+    // 2. Empty contract (0 items -> 1 RPC call)
+    let emptyCalls = 0;
+    const emptyServer: Pick<rpc.Server, "simulateTransaction"> = {
+      simulateTransaction: async () => {
+        emptyCalls += 1;
+        return simResponse([]);
+      },
+    };
+    const collectedEmpty: EscrowEntry[] = [];
+    for await (const entry of client.iterateAllEscrows(50, {
+      server: emptyServer,
+    })) {
+      collectedEmpty.push(entry);
+    }
+    assert.deepStrictEqual(collectedEmpty, []);
+    assert.strictEqual(emptyCalls, 1);
+
+    // 3. Exact page size multiple (4 items, pageSize 2 -> 2 + 2 + 0)
+    const exactFour = [1n, 2n, 3n, 4n].map((id) => sampleEntry(id));
+    const exactCalls: Array<{ startId: bigint; limit: number }> = [];
+    const exactServer: Pick<rpc.Server, "simulateTransaction"> = {
+      simulateTransaction: async (tx: Transaction) => {
+        const { startId, limit } = decodePaginatedArgs(tx);
+        exactCalls.push({ startId, limit });
+        const slice = exactFour.filter(
+          (entry) =>
+            entry.escrowId >= startId &&
+            entry.escrowId < startId + BigInt(limit)
+        );
+        return simResponse(slice);
+      },
+    };
+    const collectedExact: EscrowEntry[] = [];
+    for await (const entry of client.iterateAllEscrows(2, {
+      server: exactServer,
+    })) {
+      collectedExact.push(entry);
+    }
+    assert.deepStrictEqual(collectedExact, exactFour);
+    assert.deepStrictEqual(exactCalls, [
+      { startId: 1n, limit: 2 },
+      { startId: 3n, limit: 2 },
+      { startId: 5n, limit: 2 },
+    ]);
+
+    // 4. Custom startId
+    const customCalls: bigint[] = [];
+    const customServer: Pick<rpc.Server, "simulateTransaction"> = {
+      simulateTransaction: async (tx: Transaction) => {
+        const { startId } = decodePaginatedArgs(tx);
+        customCalls.push(startId);
+        return simResponse(startId === 10n ? [sampleEntry(10n)] : []);
+      },
+    };
+    const collectedCustom: EscrowEntry[] = [];
+    for await (const entry of client.iterateAllEscrows(5, {
+      server: customServer,
+      startId: 10n,
+    })) {
+      collectedCustom.push(entry);
+    }
+    assert.deepStrictEqual(
+      collectedCustom.map((e) => e.escrowId),
+      [10n]
+    );
+    assert.deepStrictEqual(customCalls, [10n]);
+
+    // 5. Early break stops before fetching page 2
+    let earlyCalls = 0;
+    const earlyServer: Pick<rpc.Server, "simulateTransaction"> = {
+      simulateTransaction: async () => {
+        earlyCalls += 1;
+        return simResponse([sampleEntry(1n), sampleEntry(2n)]);
+      },
+    };
+    const firstOnly: bigint[] = [];
+    for await (const entry of client.iterateAllEscrows(2, {
+      server: earlyServer,
+    })) {
+      firstOnly.push(entry.escrowId);
+      break;
+    }
+    assert.deepStrictEqual(firstOnly, [1n]);
+    assert.strictEqual(earlyCalls, 1);
+
+    // 6. Validation errors
+    await assert.rejects(
+      client.iterateAllEscrows(0, { server: emptyServer }).next(),
+      /between 1 and 50/
+    );
+    await assert.rejects(
+      client.iterateAllEscrows(51, { server: emptyServer }).next(),
+      /between 1 and 50/
+    );
+    await assert.rejects(
+      client.iterateAllEscrows(10, { server: emptyServer, startId: -1n }).next(),
+      /startId cannot be negative/
+    );
+    await assert.rejects(
+      client
+        .iterateAllEscrows(10, { server: emptyServer, sourceAccount: "BAD" })
+        .next(),
+      /Invalid sourceAccount address/
     );
   });
 });

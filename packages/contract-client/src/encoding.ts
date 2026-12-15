@@ -18,6 +18,8 @@
  * - {@link disputeRecordToScVal} / {@link scValToDisputeRecord} — dispute
  *   records (`escrow_id`, `raised_by`, `reason_hash`, shares, optional
  *   resolution metadata, and a `Vec<BytesN<32>>` of evidence hashes).
+ * - {@link escrowEntryToScVal} / {@link scValToEscrowEntry} /
+ *   {@link scValToEscrowEntries} — paginated audit entries (`escrow_id`, `record`).
  *
  * Every encoder validates before it serializes:
  *
@@ -142,6 +144,18 @@ export interface DisputeRecord {
   resolvedAt?: bigint;
   /** Free-form resolution note (`Option<String>`). */
   resolutionNote?: string;
+}
+
+/**
+ * One row of a paginated escrow audit export returned by `get_escrows_paginated`.
+ *
+ * Mirrors the contract's `EscrowEntry` struct (`escrow_id`, `record`).
+ */
+export interface EscrowEntry {
+  /** On-chain escrow identifier (`u64`). */
+  escrowId: bigint;
+  /** Decoded escrow record associated with {@link escrowId}. */
+  record: Escrow;
 }
 
 /**
@@ -902,4 +916,57 @@ export function scValToDisputeRecord(scVal: xdr.ScVal): DisputeRecord {
     resolvedAt,
     resolutionNote,
   };
+}
+
+/**
+ * Encodes an {@link EscrowEntry} as the contract's `EscrowEntry` struct.
+ *
+ * @param entry - Escrow identifier and record pair to validate and encode.
+ * @returns Canonical Soroban `scvMap` (`escrow_id`, `record`).
+ * @throws {Error} If `escrowId`, `record`, or field names are invalid.
+ */
+export function escrowEntryToScVal(entry: EscrowEntry): xdr.ScVal {
+  const label = "EscrowEntry";
+  assertRecord(entry, label);
+  assertKnownFields(entry, ["escrowId", "record"], label);
+
+  return structToScVal([
+    ["escrow_id", toWideIntScVal(entry.escrowId, "u64", "escrowId")],
+    ["record", escrowToScVal(entry.record)],
+  ]);
+}
+
+/**
+ * Decodes the contract's `EscrowEntry` struct into an {@link EscrowEntry}.
+ *
+ * @param scVal - Soroban struct element inside a `get_escrows_paginated` page.
+ * @returns Decoded escrow ID and validated {@link Escrow} record.
+ * @throws {Error} If the ScVal is not a valid `EscrowEntry` struct.
+ */
+export function scValToEscrowEntry(scVal: xdr.ScVal): EscrowEntry {
+  const label = "EscrowEntry";
+  const fields = structFields(scVal, label);
+
+  return {
+    escrowId: wideIntFromScVal(
+      requireField(fields, "escrow_id", label),
+      "u64",
+      "escrow_id"
+    ),
+    record: scValToEscrow(requireField(fields, "record", label)),
+  };
+}
+
+/**
+ * Decodes a `Vec<EscrowEntry>` returned by `get_escrows_paginated`.
+ *
+ * @param scVal - Soroban `scvVec` returned by `get_escrows_paginated`.
+ * @returns Array of decoded {@link EscrowEntry} records in page order.
+ * @throws {Error} If `scVal` is not a vector or any element is malformed.
+ */
+export function scValToEscrowEntries(scVal: xdr.ScVal): EscrowEntry[] {
+  if (!(scVal instanceof xdr.ScVal) || scVal.type !== "scvVec" || !scVal.vec) {
+    throw new Error("EscrowEntry list must be a Soroban vector ScVal (scvVec)");
+  }
+  return scVal.vec.map((item) => scValToEscrowEntry(item));
 }

@@ -14,7 +14,9 @@ import {
   Account,
   Address,
   Contract,
+  Keypair,
   Operation,
+  rpc,
   StrKey,
   TransactionBuilder,
   nativeToScVal,
@@ -26,6 +28,9 @@ import { createEscrowEventIterator } from "./events";
 import type { EscrowEvent, WatchEscrowOptions } from "./events";
 import { validateNetworkConfig, validateRpcUrl } from "./config";
 import type { NetworkName } from "./config";
+import { scValToEscrowEntries } from "./encoding";
+import type { EscrowEntry } from "./encoding";
+import { parseContractError } from "./errors";
 
 /**
  * Connection and network settings required by {@link EscrowGateClient}.
@@ -167,6 +172,31 @@ export interface EscrowRecordView {
   status: EscrowContractState;
   /** Unix timestamp, in seconds, when the escrow becomes refundable. */
   unlockTimestamp: bigint;
+}
+
+/**
+ * Maximum number of escrow entries returned per page by `get_escrows_paginated`.
+ *
+ * Matches `MAX_PAGE_SIZE` (`50`) in `contracts/src/lib.rs`.
+ */
+export const MAX_ESCROW_PAGE_SIZE = 50;
+
+/**
+ * Options for reading a single page of escrows via {@link EscrowGateClient.getEscrowsPaginated}.
+ */
+export interface PaginatedEscrowsOptions {
+  /** Injectable Soroban RPC server, primarily for tests or custom transports. */
+  server?: Pick<rpc.Server, "simulateTransaction">;
+  /** Optional `G...` source account used when building the read-only simulation transaction. */
+  sourceAccount?: string;
+}
+
+/**
+ * Options for streaming all escrows via {@link EscrowGateClient.iterateAllEscrows}.
+ */
+export interface IterateAllEscrowsOptions extends PaginatedEscrowsOptions {
+  /** Inclusive starting escrow ID (`u64 >= 0`). Defaults to `1n`. */
+  startId?: bigint;
 }
 
 /**
@@ -594,6 +624,167 @@ export class EscrowGateClient {
   }
 
   /**
+   * Builds arguments for the contract's `get_escrows_paginated` query.
+   *
+   * @param startId - Inclusive starting escrow ID (`u64 >= 0`).
+   * @param limit - Number of entries requested (`1..=50`).
+   * @returns ScVal arguments in contract call order (`start_id`, `limit`).
+   * @throws {Error} If `startId` is negative/out of `u64` range or `limit` is outside `1..=50`.
+   */
+  public buildGetEscrowsPaginatedTx(
+    startId: bigint,
+    limit: number
+  ): xdr.ScVal[] {
+    if (typeof startId !== "bigint") {
+      throw new Error("startId must be a bigint");
+    }
+    if (startId < 0n) {
+      throw new Error("startId cannot be negative");
+    }
+    if (startId > (1n << 64n) - 1n) {
+      throw new Error(`startId exceeds u64 maximum: ${startId}`);
+    }
+    if (
+      typeof limit !== "number" ||
+      !Number.isInteger(limit) ||
+      limit < 1 ||
+      limit > MAX_ESCROW_PAGE_SIZE
+    ) {
+      throw new Error(
+        `limit must be an integer between 1 and ${MAX_ESCROW_PAGE_SIZE} (got ${String(limit)})`
+      );
+    }
+    return [
+      nativeToScVal(startId, { type: "u64" }),
+      nativeToScVal(limit, { type: "u32" }),
+    ];
+  }
+
+  /**
+   * Reads a single page of escrow entries via Soroban RPC simulation.
+   *
+   * @param startId - Inclusive starting escrow ID (`u64 >= 0`).
+   * @param limit - Page size between `1` and {@link MAX_ESCROW_PAGE_SIZE} (`50`).
+   * @param options - Optional injectable RPC server and source account override.
+   * @returns Array of decoded {@link EscrowEntry} values in ascending ID order.
+   * @throws {ContractError} When simulation reports a contract failure.
+   * @throws {Error} When arguments are invalid or the RPC response is malformed.
+   */
+  public async getEscrowsPaginated(
+    startId: bigint,
+    limit: number,
+    options: PaginatedEscrowsOptions = {}
+  ): Promise<EscrowEntry[]> {
+    if (options === null || typeof options !== "object" || Array.isArray(options)) {
+      throw new TypeError("options must be an object");
+    }
+    const sourceAccount = options.sourceAccount ?? Keypair.random().publicKey();
+    if (
+      typeof sourceAccount !== "string" ||
+      sourceAccount.trim() !== sourceAccount ||
+      !StrKey.isValidEd25519PublicKey(sourceAccount)
+    ) {
+      throw new Error(`Invalid sourceAccount address: ${String(sourceAccount)}`);
+    }
+
+    const args = this.buildGetEscrowsPaginatedTx(startId, limit);
+    const transaction = new TransactionBuilder(new Account(sourceAccount, "0"), {
+      fee: "100",
+      networkPassphrase: this.config.networkPassphrase,
+    })
+      .addOperation(this.buildOperation("get_escrows_paginated", args))
+      .setTimeout(30)
+      .build();
+
+    const server =
+      options.server ??
+      new rpc.Server(this.config.rpcUrl, {
+        allowHttp: this.config.rpcUrl.startsWith("http://"),
+      });
+    const response = await server.simulateTransaction(transaction);
+    if (rpc.Api.isSimulationError(response)) {
+      const contractError = parseContractError(response, {
+        contractId: this.config.contractId,
+      });
+      if (contractError) {
+        throw contractError;
+      }
+      throw new Error(
+        `get_escrows_paginated simulation failed: ${response.error}`
+      );
+    }
+
+    const retval = "result" in response ? response.result?.retval : undefined;
+    if (!retval) {
+      throw new Error("get_escrows_paginated simulation returned no result");
+    }
+    return scValToEscrowEntries(retval);
+  }
+
+  /**
+   * Iterates over all escrows across consecutive pages using cursor pagination.
+   *
+   * Advances the cursor to `lastEntry.escrowId + 1n` after each full page and
+   * stops when a page is empty or shorter than `pageSize`. Breaking early out
+   * of `for await` stops immediately without requesting subsequent pages.
+   *
+   * @param pageSize - Entries fetched per RPC call (`1..=50`). Defaults to {@link MAX_ESCROW_PAGE_SIZE}.
+   * @param options - Optional starting cursor, injectable RPC server, and source account override.
+   * @returns Asynchronous iterator yielding {@link EscrowEntry} records in ascending order.
+   * @throws {Error} When `pageSize`, `startId`, `sourceAccount`, or RPC responses are invalid.
+   */
+  public async *iterateAllEscrows(
+    pageSize: number = MAX_ESCROW_PAGE_SIZE,
+    options: IterateAllEscrowsOptions = {}
+  ): AsyncIterableIterator<EscrowEntry> {
+    if (options === null || typeof options !== "object" || Array.isArray(options)) {
+      throw new TypeError("options must be an object");
+    }
+    const startId = options.startId ?? 1n;
+    // Validate cursor, pageSize, and sourceAccount upfront before first query.
+    this.buildGetEscrowsPaginatedTx(startId, pageSize);
+    if (
+      options.sourceAccount !== undefined &&
+      (typeof options.sourceAccount !== "string" ||
+        options.sourceAccount.trim() !== options.sourceAccount ||
+        !StrKey.isValidEd25519PublicKey(options.sourceAccount))
+    ) {
+      throw new Error(
+        `Invalid sourceAccount address: ${String(options.sourceAccount)}`
+      );
+    }
+
+    const u64Max = (1n << 64n) - 1n;
+    let cursor = startId;
+    while (true) {
+      const page = await this.getEscrowsPaginated(cursor, pageSize, {
+        server: options.server,
+        sourceAccount: options.sourceAccount,
+      });
+      if (page.length === 0) {
+        break;
+      }
+      for (const entry of page) {
+        yield entry;
+      }
+      if (page.length < pageSize) {
+        break;
+      }
+      const lastId = page[page.length - 1].escrowId;
+      if (lastId === u64Max) {
+        break;
+      }
+      const nextCursor = lastId + 1n;
+      if (nextCursor <= cursor) {
+        throw new Error(
+          `Pagination cursor did not advance (cursor=${cursor}, lastId=${lastId})`
+        );
+      }
+      cursor = nextCursor;
+    }
+  }
+
+  /**
    * Creates a Soroban contract invocation operation for a supported method.
    *
    * @param method - Contract method name to invoke.
@@ -613,7 +804,8 @@ export class EscrowGateClient {
       | "get_counter"
       | "get_admin"
       | "get_treasury"
-      | "get_fee_bps",
+      | "get_fee_bps"
+      | "get_escrows_paginated",
     args: xdr.ScVal[]
   ): xdr.Operation {
     return this.contract.call(method, ...args);
