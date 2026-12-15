@@ -40,6 +40,8 @@ import {
 import { Input } from "@/components/ui/input";
 import { DesktopNav, MobileNav } from "@/components/MobileNav";
 import { PaymentQR } from "@/components/PaymentQR";
+import { RecentEscrowsDrawer } from "@/components/RecentEscrowsDrawer";
+import { recordEscrowHistory, type RecentEscrowAction } from "@/lib/escrowHistory";
 import { handleHorizontalButtonKeyDown } from "@/lib/a11y";
 import {
   SimulationModal,
@@ -214,7 +216,8 @@ export default function HomePage() {
   const executeFreighterTransaction = async (
     operationBuilder: () => xdr.Operation,
     description: string,
-    funding?: { amount: string; memoHashHex: string; assetCode: string }
+    funding?: { amount: string; memoHashHex: string; assetCode: string },
+    historyMeta?: { escrowId: string; action: RecentEscrowAction; token?: string; amount?: string }
   ) => {
     if (!walletAddress) {
       setTxState("wallet-required");
@@ -316,6 +319,16 @@ export default function HomePage() {
 
       const confirmation = await pollTransactionConfirmation(server, realTxHash);
 
+      recordEscrowHistory({
+        id: historyMeta?.escrowId ?? String(confirmation.ledger),
+        txHash: realTxHash,
+        walletAddress,
+        action: historyMeta?.action ?? "created",
+        token: historyMeta?.token,
+        amount: historyMeta?.amount,
+        timestamp: new Date().toISOString(),
+      });
+
       setTxState("confirmed");
       setStatusMessage(
         `Action successfully confirmed onchain in ledger ${confirmation.ledger}! Transaction Hash: ${realTxHash.slice(
@@ -364,6 +377,12 @@ export default function HomePage() {
           amount,
           memoHashHex: computedProfileHashHex,
           assetCode: tokenPreset === "usdc" ? "USDC" : tokenPreset === "xlm" ? "XLM" : "TOKEN",
+        },
+        {
+          escrowId: manageEscrowId || "latest",
+          action: "created",
+          token: tokenPreset === "usdc" ? "USDC" : tokenPreset === "xlm" ? "XLM" : "TOKEN",
+          amount,
         }
       );
     } catch (err: unknown) {
@@ -393,12 +412,16 @@ export default function HomePage() {
             walletAddress,
             targetAnchor
           ),
-        `release for escrow #${manageEscrowId} to anchor`
+        `release for escrow #${manageEscrowId} to anchor`,
+        undefined,
+        { escrowId: manageEscrowId, action: "released" }
       );
     } else if (manageAction === "refund") {
       await executeFreighterTransaction(
         () => buildRefundContractCall(config.contractId, escrowIdBigInt),
-        `refund claim for escrow #${manageEscrowId}`
+        `refund claim for escrow #${manageEscrowId}`,
+        undefined,
+        { escrowId: manageEscrowId, action: "refunded" }
       );
     } else if (manageAction === "dispute") {
       const payerBps = parseInt(payerDisputeBps, 10) || 5000;
@@ -412,7 +435,9 @@ export default function HomePage() {
             payerBps,
             beneficiaryBps
           ),
-        `dispute resolution (${payerBps / 100}% payer / ${beneficiaryBps / 100}% beneficiary)`
+        `dispute resolution (${payerBps / 100}% payer / ${beneficiaryBps / 100}% beneficiary)`,
+        undefined,
+        { escrowId: manageEscrowId, action: "disputed" }
       );
     }
   };
@@ -1055,6 +1080,8 @@ export default function HomePage() {
                 </div>
               </CardContent>
             </Card>
+
+            <RecentEscrowsDrawer walletAddress={walletAddress} />
           </aside>
         </div>
       </main>
