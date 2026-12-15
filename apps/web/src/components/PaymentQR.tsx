@@ -500,4 +500,18 @@ export function PaymentQR({ size = 224, className = "", onCopy, ...input }: Paym
   );
 }
 
+/** Lightweight loading placeholder shown while PaymentQR chunk loads on demand. */
+export function PaymentQRSkeleton({ className = "" }: { className?: string }) {
+  return (
+    <div
+      role="status"
+      aria-busy="true"
+      data-testid="payment-qr-loading"
+      className={`rounded-2xl border border-border bg-card p-4 text-xs text-muted-foreground animate-pulse ${className}`}
+    >
+      Loading payment QR...
+    </div>
+  );
+}
+
 export default PaymentQR;

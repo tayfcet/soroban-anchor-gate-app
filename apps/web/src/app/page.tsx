@@ -1,6 +1,7 @@
 "use client";
 
 import React, { useState, useEffect, useRef, useCallback } from "react";
+import dynamic from "next/dynamic";
 import {
   isConnected,
   requestAccess,
@@ -39,8 +40,20 @@ import {
 } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
 import { DesktopNav, MobileNav } from "@/components/MobileNav";
-import { PaymentQR } from "@/components/PaymentQR";
 import { handleHorizontalButtonKeyDown } from "@/lib/a11y";
+
+const PaymentQR = dynamic(() => import("@/components/PaymentQR"), {
+  ssr: false,
+  loading: () => (
+    <div
+      role="status"
+      aria-busy="true"
+      className="rounded-2xl border border-border bg-card p-4 text-xs text-muted-foreground animate-pulse"
+    >
+      Loading payment QR...
+    </div>
+  ),
+});
 import {
   SimulationModal,
   runPreflightSimulation,

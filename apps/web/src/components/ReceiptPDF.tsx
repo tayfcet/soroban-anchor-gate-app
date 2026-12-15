@@ -288,3 +288,19 @@ export function ReceiptPDF({ transaction, className }: ReceiptPDFProps) {
     </Card>
   );
 }
+
+/** Lightweight loading placeholder shown while ReceiptPDF chunk loads on demand. */
+export function ReceiptPDFSkeleton({ className = "" }: { className?: string }) {
+  return (
+    <div
+      role="status"
+      aria-busy="true"
+      data-testid="receipt-pdf-loading"
+      className={`rounded-2xl border border-border bg-card p-6 text-xs text-muted-foreground animate-pulse ${className}`}
+    >
+      Loading receipt generator...
+    </div>
+  );
+}
+
+export default ReceiptPDF;

@@ -1,8 +1,14 @@
 import assert from "node:assert";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
 import { describe, test } from "node:test";
-import {
+import * as React from "react";
+import { renderToStaticMarkup } from "react-dom/server";
+import ReceiptPDFDefault, {
   RECEIPT_BRAND,
   RECEIPT_DISCLAIMER,
+  ReceiptPDF,
+  ReceiptPDFSkeleton,
   buildReceiptPdf,
   formatReceiptTimestamp,
   receiptFileName,
@@ -10,6 +16,7 @@ import {
   wrapText,
   type ReceiptTransaction,
 } from "../components/ReceiptPDF";
+import PaymentQRDefault, { PaymentQR, PaymentQRSkeleton } from "../components/PaymentQR";
 
 const MOCK: ReceiptTransaction = {
   transactionHash:
@@ -151,5 +158,38 @@ describe("ReceiptPDF helpers", () => {
       formatReceiptTimestamp(new Date("2026-01-02T03:04:05.678Z")),
       "2026-01-02 03:04:05 UTC"
     );
+  });
+});
+
+describe("Lazy-loading exports and dynamic page wiring", () => {
+  test("exports default components for next/dynamic and accessible loading skeletons", () => {
+    assert.strictEqual(ReceiptPDFDefault, ReceiptPDF);
+    assert.strictEqual(PaymentQRDefault, PaymentQR);
+
+    const pdfPlaceholder = renderToStaticMarkup(React.createElement(ReceiptPDFSkeleton));
+    assert.match(pdfPlaceholder, /role="status"/);
+    assert.match(pdfPlaceholder, /aria-busy="true"/);
+    assert.match(pdfPlaceholder, /Loading receipt generator/);
+
+    const qrPlaceholder = renderToStaticMarkup(React.createElement(PaymentQRSkeleton));
+    assert.match(qrPlaceholder, /role="status"/);
+    assert.match(qrPlaceholder, /aria-busy="true"/);
+    assert.match(qrPlaceholder, /Loading payment QR/);
+  });
+
+  test("page routes dynamically import PaymentQR and ReceiptPDF via next/dynamic", () => {
+    const homeSource = readFileSync(join(process.cwd(), "src/app/page.tsx"), "utf-8");
+    const escrowPageSource = readFileSync(
+      join(process.cwd(), "src/app/escrow/[id]/page.tsx"),
+      "utf-8"
+    );
+
+    assert.match(homeSource, /import dynamic from "next\/dynamic"/);
+    assert.match(homeSource, /dynamic\(\(\) => import\("@\/components\/PaymentQR"\)/);
+    assert.doesNotMatch(homeSource, /import\s+\{\s*PaymentQR\s*\}\s+from\s+"@\/components\/PaymentQR"/);
+
+    assert.match(escrowPageSource, /import dynamic from "next\/dynamic"/);
+    assert.match(escrowPageSource, /dynamic\(\(\) => import\("@\/components\/PaymentQR"\)/);
+    assert.match(escrowPageSource, /dynamic\(\(\) => import\("@\/components\/ReceiptPDF"\)/);
   });
 });
