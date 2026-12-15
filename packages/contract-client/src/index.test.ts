@@ -4,6 +4,8 @@ import {
   EscrowGateClient,
   EscrowContractState,
   EscrowError,
+  computeHashlockDigest,
+  computeHashlockDigestHex,
   computeProfileHash,
   disputeRecordToScVal,
   escrowToScVal,
@@ -19,6 +21,7 @@ import {
   toStroops,
   validateClientConfig,
   validateProfileHashHex,
+  verifyHashlockPreimage,
 } from "./index";
 import {
   Keypair,
@@ -1066,5 +1069,217 @@ describe("Soroban struct encoding (Escrow, FeeConfig, DisputeRecord)", () => {
         ),
       /resolution_note could not be decoded as UTF-8 text/
     );
+  });
+});
+
+describe("HTLC Hashlock & Preimage Release (#303)", () => {
+  const validContractId =
+    "CBIHLECKLMXYK6FPHSGGVYF6AHNFRHR3T5EIFIS3PFQDFKDQWNR25PHT";
+  const validConfig = {
+    contractId: validContractId,
+    rpcUrl: "https://soroban-testnet.stellar.org",
+    networkPassphrase: "Test SDF Network ; September 2015",
+  };
+  const caller = Keypair.random().publicKey();
+
+  // Standard NIST SHA-256 test vector for "abc":
+  // ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad
+  const abcDigestHex =
+    "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+
+  test("computeHashlockDigest and computeHashlockDigestHex match SHA-256 test vectors", () => {
+    const buf = computeHashlockDigest("abc");
+    assert.ok(Buffer.isBuffer(buf));
+    assert.strictEqual(buf.length, 32);
+    assert.strictEqual(buf.toString("hex"), abcDigestHex);
+    assert.strictEqual(computeHashlockDigestHex("abc"), abcDigestHex);
+
+    const bytes = new Uint8Array([0x61, 0x62, 0x63]);
+    assert.strictEqual(computeHashlockDigestHex(bytes), abcDigestHex);
+    assert.deepStrictEqual(computeHashlockDigest(bytes), buf);
+  });
+
+  test("verifyHashlockPreimage validates matching and mismatching preimages in constant time", () => {
+    const digestBytes = new Uint8Array(Buffer.from(abcDigestHex, "hex"));
+
+    assert.strictEqual(verifyHashlockPreimage("abc", abcDigestHex), true);
+    assert.strictEqual(
+      verifyHashlockPreimage("abc", abcDigestHex.toUpperCase()),
+      true
+    );
+    assert.strictEqual(
+      verifyHashlockPreimage(new TextEncoder().encode("abc"), digestBytes),
+      true
+    );
+
+    assert.strictEqual(verifyHashlockPreimage("abd", abcDigestHex), false);
+    assert.strictEqual(verifyHashlockPreimage("abd", digestBytes), false);
+  });
+
+  test("rejects empty preimages and malformed non-32-byte hashlocks", () => {
+    assert.throws(() => computeHashlockDigest(""), /cannot be empty/);
+    assert.throws(
+      () => computeHashlockDigest(new Uint8Array(0)),
+      /cannot be empty/
+    );
+    assert.throws(() => computeHashlockDigestHex(""), /cannot be empty/);
+    assert.throws(
+      () => verifyHashlockPreimage("", abcDigestHex),
+      /cannot be empty/
+    );
+    assert.throws(
+      () => verifyHashlockPreimage(new Uint8Array(), abcDigestHex),
+      /cannot be empty/
+    );
+
+    assert.throws(
+      () => verifyHashlockPreimage("abc", "deadbeef"),
+      /exactly 32 bytes/
+    );
+    assert.throws(
+      () => verifyHashlockPreimage("abc", `0x${abcDigestHex}`),
+      /exactly 32 bytes/
+    );
+    assert.throws(
+      () => verifyHashlockPreimage("abc", "z".repeat(64)),
+      /exactly 32 bytes/
+    );
+    assert.throws(
+      () => verifyHashlockPreimage("abc", new Uint8Array(31)),
+      /exactly 32 bytes \(got 31\)/
+    );
+    assert.throws(
+      () => verifyHashlockPreimage("abc", new Uint8Array(33)),
+      /exactly 32 bytes \(got 33\)/
+    );
+  });
+
+  test("setHashlock, releaseWithPreimage, and buildGetHashlockTx encode Soroban args and operations", () => {
+    const client = new EscrowGateClient(validConfig);
+    const digestBytes = new Uint8Array(Buffer.from(abcDigestHex, "hex"));
+
+    // Hex string hashlock
+    const setArgsHex = client.buildSetHashlockTx({
+      escrowId: 12n,
+      caller,
+      hashlock: abcDigestHex,
+    });
+    assert.strictEqual(setArgsHex.length, 3);
+    assert.strictEqual(scValToNative(setArgsHex[0]), 12n);
+    assert.strictEqual(scValToNative(setArgsHex[1]), caller);
+    assert.strictEqual(
+      Buffer.from(scValToNative(setArgsHex[2]) as Uint8Array).toString("hex"),
+      abcDigestHex
+    );
+
+    // Uint8Array hashlock + Operation
+    const setOp = client.setHashlock({
+      escrowId: 12n,
+      caller,
+      hashlock: digestBytes,
+    });
+    assert.strictEqual(setOp.body.type, "invokeHostFunction");
+    if (setOp.body.type !== "invokeHostFunction") {
+      throw new Error("Expected invokeHostFunction");
+    }
+    const setHf = setOp.body.invokeHostFunctionOp.hostFunction;
+    assert.strictEqual(setHf.type, "hostFunctionTypeInvokeContract");
+    if (setHf.type !== "hostFunctionTypeInvokeContract") {
+      throw new Error("Expected hostFunctionTypeInvokeContract");
+    }
+    assert.strictEqual(setHf.invokeContract.functionName.toString(), "set_hashlock");
+    assert.strictEqual(setHf.invokeContract.args.length, 3);
+
+    // releaseWithPreimage with string preimage + expectedHashlock
+    const relOp = client.releaseWithPreimage({
+      escrowId: 12n,
+      preimage: "abc",
+      expectedHashlock: abcDigestHex,
+    });
+    assert.strictEqual(relOp.body.type, "invokeHostFunction");
+    if (relOp.body.type !== "invokeHostFunction") {
+      throw new Error("Expected invokeHostFunction");
+    }
+    const relHf = relOp.body.invokeHostFunctionOp.hostFunction;
+    assert.strictEqual(relHf.type, "hostFunctionTypeInvokeContract");
+    if (relHf.type !== "hostFunctionTypeInvokeContract") {
+      throw new Error("Expected hostFunctionTypeInvokeContract");
+    }
+    assert.strictEqual(
+      relHf.invokeContract.functionName.toString(),
+      "release_with_preimage"
+    );
+    assert.strictEqual(relHf.invokeContract.args.length, 2);
+    assert.strictEqual(scValToNative(relHf.invokeContract.args[0]), 12n);
+    assert.strictEqual(
+      Buffer.from(
+        scValToNative(relHf.invokeContract.args[1]) as Uint8Array
+      ).toString("utf8"),
+      "abc"
+    );
+
+    // releaseWithPreimage with Uint8Array preimage without expectedHashlock
+    const relBytesArgs = client.buildReleaseWithPreimageTx({
+      escrowId: 13n,
+      preimage: new Uint8Array([1, 2, 3, 4]),
+    });
+    assert.strictEqual(scValToNative(relBytesArgs[0]), 13n);
+    assert.deepStrictEqual(
+      Array.from(scValToNative(relBytesArgs[1]) as Uint8Array),
+      [1, 2, 3, 4]
+    );
+
+    // get_hashlock args & operation
+    const getArgs = client.buildGetHashlockTx(12n);
+    assert.strictEqual(getArgs.length, 1);
+    assert.strictEqual(scValToNative(getArgs[0]), 12n);
+    const getOp = client.buildOperation("get_hashlock", getArgs);
+    assert.strictEqual(getOp.body.type, "invokeHostFunction");
+
+    // Rejections on client builders
+    assert.throws(
+      () =>
+        client.releaseWithPreimage({
+          escrowId: 12n,
+          preimage: "wrong-secret",
+          expectedHashlock: abcDigestHex,
+        }),
+      /does not match expectedHashlock/
+    );
+    assert.throws(
+      () =>
+        client.releaseWithPreimage({
+          escrowId: 12n,
+          preimage: "",
+        }),
+      /cannot be empty/
+    );
+    assert.throws(
+      () =>
+        client.releaseWithPreimage({
+          escrowId: -1n,
+          preimage: "abc",
+        }),
+      /escrowId cannot be negative/
+    );
+    assert.throws(
+      () =>
+        client.setHashlock({
+          escrowId: 1n,
+          caller: "INVALID",
+          hashlock: abcDigestHex,
+        }),
+      /Invalid caller address/
+    );
+    assert.throws(
+      () =>
+        client.setHashlock({
+          escrowId: 1n,
+          caller,
+          hashlock: new Uint8Array(16),
+        }),
+      /exactly 32 bytes/
+    );
+    assert.throws(() => client.buildGetHashlockTx(-5n), /negative/);
   });
 });

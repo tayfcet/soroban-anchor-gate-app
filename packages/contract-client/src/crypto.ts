@@ -32,7 +32,7 @@
  * @packageDocumentation
  */
 
-import { createHash } from "crypto";
+import { createHash, timingSafeEqual } from "crypto";
 
 /**
  * Beneficiary banking coordinates committed to on-chain.
@@ -363,4 +363,103 @@ export function formatBankingProfileHash(hash: Uint8Array): string {
  */
 export function hashBankingProfileHex(profile: BankingProfile): string {
   return formatBankingProfileHash(hashBankingProfile(profile));
+}
+
+/**
+ * Normalizes a 32-byte HTLC hashlock digest from hexadecimal text or raw bytes.
+ *
+ * Accepts either a 64-character hexadecimal string or a 32-byte `Uint8Array`
+ * and rejects any other length or malformed encoding.
+ *
+ * @param hashlock - Expected 32-byte SHA-256 hashlock digest.
+ * @returns A 32-byte `Buffer` suitable for Soroban `BytesN<32>` encoding or
+ *   constant-time comparison.
+ * @throws {Error} If `hashlock` is not 64 hex characters or 32 bytes.
+ */
+export function parseHashlockDigest(hashlock: string | Uint8Array): Buffer {
+  if (typeof hashlock === "string") {
+    if (!/^[0-9a-fA-F]{64}$/.test(hashlock)) {
+      throw new Error(
+        "Hashlock must be exactly 32 bytes (64 hexadecimal characters)"
+      );
+    }
+    return Buffer.from(hashlock, "hex");
+  }
+  if (hashlock instanceof Uint8Array) {
+    if (hashlock.length !== PROFILE_HASH_BYTES) {
+      throw new Error(
+        `Hashlock must be exactly 32 bytes (got ${hashlock.length})`
+      );
+    }
+    return Buffer.from(hashlock);
+  }
+  throw new Error(
+    "Hashlock must be a 64-character hex string or a 32-byte Uint8Array"
+  );
+}
+
+/**
+ * Computes the 32-byte SHA-256 hashlock digest for an HTLC preimage.
+ *
+ * Mirrors the contract's `env.crypto().sha256(&preimage)` calculation in
+ * `release_with_preimage`. String preimages are encoded as UTF-8.
+ *
+ * @param preimage - Secret preimage bytes or non-empty UTF-8 string.
+ * @returns The 32-byte SHA-256 digest as a Node `Buffer`.
+ * @throws {Error} If `preimage` is empty or neither a `Uint8Array` nor a string.
+ */
+export function computeHashlockDigest(preimage: Uint8Array | string): Buffer {
+  if (typeof preimage === "string") {
+    if (preimage.length === 0) {
+      throw new Error("Preimage cannot be empty");
+    }
+    return createHash("sha256").update(preimage, "utf8").digest();
+  }
+  if (preimage instanceof Uint8Array) {
+    if (preimage.length === 0) {
+      throw new Error("Preimage cannot be empty");
+    }
+    return createHash("sha256").update(preimage).digest();
+  }
+  throw new Error("Preimage must be a non-empty string or Uint8Array");
+}
+
+/**
+ * Computes the 32-byte SHA-256 hashlock digest as lowercase hexadecimal text.
+ *
+ * Convenience wrapper around {@link computeHashlockDigest} for passing the
+ * commitment into {@link SetHashlockParams.hashlock}.
+ *
+ * @param preimage - Secret preimage bytes or non-empty UTF-8 string.
+ * @returns 64 lowercase hexadecimal characters.
+ * @throws {Error} If `preimage` is empty or invalid.
+ */
+export function computeHashlockDigestHex(
+  preimage: Uint8Array | string
+): string {
+  return computeHashlockDigest(preimage).toString("hex");
+}
+
+/**
+ * Verifies an HTLC preimage against an expected 32-byte SHA-256 hashlock in
+ * constant time.
+ *
+ * Performs a strict 32-byte validation on `expectedHashlock` and a non-empty
+ * check on `preimage` before running `crypto.timingSafeEqual`.
+ *
+ * @param preimage - Candidate secret preimage bytes or non-empty UTF-8 string.
+ * @param expectedHashlock - Expected 32-byte SHA-256 digest as 64 hex chars or
+ *   a 32-byte `Uint8Array`.
+ * @returns `true` if `SHA-256(preimage)` equals `expectedHashlock`, `false`
+ *   otherwise.
+ * @throws {Error} If `preimage` is empty/invalid or `expectedHashlock` is not
+ *   strictly 32 bytes.
+ */
+export function verifyHashlockPreimage(
+  preimage: Uint8Array | string,
+  expectedHashlock: string | Uint8Array
+): boolean {
+  const expected = parseHashlockDigest(expectedHashlock);
+  const computed = computeHashlockDigest(preimage);
+  return timingSafeEqual(computed, expected);
 }

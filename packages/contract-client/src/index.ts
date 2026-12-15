@@ -26,6 +26,34 @@ import { createEscrowEventIterator } from "./events";
 import type { EscrowEvent, WatchEscrowOptions } from "./events";
 import { validateNetworkConfig, validateRpcUrl } from "./config";
 import type { NetworkName } from "./config";
+import {
+  computeHashlockDigest,
+  parseHashlockDigest,
+  verifyHashlockPreimage,
+} from "./crypto";
+
+const U64_MAX = (1n << 64n) - 1n;
+
+/**
+ * Validates and encodes a `u64` identifier (such as `escrowId`).
+ *
+ * @param id - Candidate non-negative 64-bit unsigned integer.
+ * @param field - Field name used in error messages.
+ * @returns Encoded Soroban `u64` `ScVal`.
+ * @throws {Error} If `id` is not a `bigint`, is negative, or exceeds `u64`.
+ */
+function toU64IdScVal(id: bigint, field: string = "escrowId"): xdr.ScVal {
+  if (typeof id !== "bigint") {
+    throw new Error(`${field} must be a bigint`);
+  }
+  if (id < 0n) {
+    throw new Error(`${field} cannot be negative`);
+  }
+  if (id > U64_MAX) {
+    throw new Error(`${field} is out of range for u64`);
+  }
+  return nativeToScVal(id, { type: "u64" });
+}
 
 /**
  * Connection and network settings required by {@link EscrowGateClient}.
@@ -147,6 +175,35 @@ export interface SetTokenWhitelistParams {
   token: string;
   /** Whether the token should be allowed for escrow creation. */
   whitelisted: boolean;
+}
+
+/**
+ * Arguments for attaching a SHA-256 HTLC hashlock to a funded escrow through
+ * `set_hashlock`.
+ */
+export interface SetHashlockParams {
+  /** Identifier of the escrow to lock with a hashlock (`u64`). */
+  escrowId: bigint;
+  /** Stellar account authorized to set the hashlock (payer or admin). */
+  caller: string;
+  /** 32-byte SHA-256 hashlock digest as 64 hex characters or a 32-byte `Uint8Array`. */
+  hashlock: string | Uint8Array;
+}
+
+/**
+ * Arguments for releasing a hashlocked escrow by revealing the secret preimage
+ * through `release_with_preimage`.
+ */
+export interface ReleaseWithPreimageParams {
+  /** Identifier of the hashlocked escrow to release (`u64`). */
+  escrowId: bigint;
+  /** Non-empty secret preimage bytes or UTF-8 string whose SHA-256 matches the hashlock. */
+  preimage: Uint8Array | string;
+  /**
+   * Optional expected 32-byte hashlock digest verified client-side before
+   * building the transaction arguments, preventing wasted fees on mismatch.
+   */
+  expectedHashlock?: string | Uint8Array;
 }
 
 /**
@@ -594,6 +651,110 @@ export class EscrowGateClient {
   }
 
   /**
+   * Builds arguments for the contract's `set_hashlock` method.
+   *
+   * @param params - Escrow identifier, authorized caller, and 32-byte SHA-256
+   *   hashlock digest.
+   * @returns ScVal arguments in contract call order: `[escrow_id, caller, hashlock]`.
+   * @throws {Error} If `escrowId` is invalid, `caller` is not a valid Stellar
+   *   address, or `hashlock` is not 32 bytes / 64 hexadecimal characters.
+   */
+  public buildSetHashlockTx(params: SetHashlockParams): xdr.ScVal[] {
+    if (!params || typeof params !== "object") {
+      throw new TypeError("SetHashlockParams is required");
+    }
+    const escrowIdScVal = toU64IdScVal(params.escrowId, "escrowId");
+    if (
+      typeof params.caller !== "string" ||
+      params.caller.trim() !== params.caller ||
+      !isValidAddress(params.caller)
+    ) {
+      throw new Error(`Invalid caller address: ${String(params.caller)}`);
+    }
+    const hashlockBytes = parseHashlockDigest(params.hashlock);
+    return [
+      escrowIdScVal,
+      new Address(params.caller).toScVal(),
+      xdr.ScVal.scvBytes(hashlockBytes),
+    ];
+  }
+
+  /**
+   * Builds a Soroban contract invocation operation for `set_hashlock`.
+   *
+   * @param params - Escrow identifier, authorized caller, and 32-byte hashlock.
+   * @returns An operation ready to be added to a `TransactionBuilder`.
+   * @throws {Error} If any parameter fails validation.
+   */
+  public setHashlock(params: SetHashlockParams): xdr.Operation {
+    return this.buildOperation("set_hashlock", this.buildSetHashlockTx(params));
+  }
+
+  /**
+   * Builds arguments for the contract's `release_with_preimage` method.
+   *
+   * If `params.expectedHashlock` is supplied, validates client-side in constant
+   * time that `SHA-256(preimage)` matches before encoding arguments.
+   *
+   * @param params - Escrow identifier, non-empty preimage, and optional expected
+   *   hashlock for pre-flight verification.
+   * @returns ScVal arguments in contract call order: `[escrow_id, preimage]`.
+   * @throws {Error} If `escrowId` is invalid, `preimage` is empty,
+   *   `expectedHashlock` is malformed, or the preimage digest does not match
+   *   `expectedHashlock`.
+   */
+  public buildReleaseWithPreimageTx(
+    params: ReleaseWithPreimageParams
+  ): xdr.ScVal[] {
+    if (!params || typeof params !== "object") {
+      throw new TypeError("ReleaseWithPreimageParams is required");
+    }
+    const escrowIdScVal = toU64IdScVal(params.escrowId, "escrowId");
+    if (params.expectedHashlock !== undefined) {
+      if (!verifyHashlockPreimage(params.preimage, params.expectedHashlock)) {
+        throw new Error(
+          "Preimage SHA-256 digest does not match expectedHashlock"
+        );
+      }
+    } else {
+      computeHashlockDigest(params.preimage);
+    }
+    const preimageBytes =
+      typeof params.preimage === "string"
+        ? Buffer.from(params.preimage, "utf8")
+        : Buffer.from(params.preimage);
+    return [escrowIdScVal, xdr.ScVal.scvBytes(preimageBytes)];
+  }
+
+  /**
+   * Builds a Soroban contract invocation operation for `release_with_preimage`.
+   *
+   * @param params - Escrow identifier, non-empty preimage, and optional expected
+   *   hashlock.
+   * @returns An operation ready to be added to a `TransactionBuilder`.
+   * @throws {Error} If any parameter or optional hashlock check fails.
+   */
+  public releaseWithPreimage(
+    params: ReleaseWithPreimageParams
+  ): xdr.Operation {
+    return this.buildOperation(
+      "release_with_preimage",
+      this.buildReleaseWithPreimageTx(params)
+    );
+  }
+
+  /**
+   * Builds arguments for the contract's `get_hashlock` query.
+   *
+   * @param escrowId - Identifier of the escrow whose hashlock is queried (`u64`).
+   * @returns ScVal arguments containing the escrow ID.
+   * @throws {Error} If `escrowId` is invalid or negative.
+   */
+  public buildGetHashlockTx(escrowId: bigint): xdr.ScVal[] {
+    return [toU64IdScVal(escrowId, "escrowId")];
+  }
+
+  /**
    * Creates a Soroban contract invocation operation for a supported method.
    *
    * @param method - Contract method name to invoke.
@@ -609,6 +770,9 @@ export class EscrowGateClient {
       | "resolve_dispute"
       | "set_token_whitelist"
       | "is_token_whitelisted"
+      | "set_hashlock"
+      | "release_with_preimage"
+      | "get_hashlock"
       | "get_escrow"
       | "get_counter"
       | "get_admin"
