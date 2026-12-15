@@ -1,4 +1,5 @@
 import {
+  Account,
   Address,
   Contract,
   StrKey,
@@ -6,9 +7,184 @@ import {
   TransactionBuilder,
   nativeToScVal,
   rpc,
+  scValToNative,
   xdr,
 } from "@stellar/stellar-sdk";
 import { parseTokenAmount } from "./crypto";
+import type { EscrowTimelineStatus } from "@/components/EscrowTimeline";
+
+export const SIMULATION_READ_SOURCE =
+  "GAAZI4TCR3TY5OJHCTJC2A4QSY6CJWJH5IAJTGKIN2ER7LBNVKOCCWN7";
+
+export type OnChainEscrowStatus = "Funded" | "Disbursed" | "Refunded" | "Disputed";
+
+export interface OnChainEscrowRecord {
+  id: string;
+  payer: string;
+  beneficiary: string;
+  token: string;
+  amount: bigint;
+  profileHashHex: string;
+  status: OnChainEscrowStatus;
+  unlockTimestamp: bigint;
+}
+
+export function parseNumericEscrowId(rawId: string): bigint | null {
+  const trimmed = (rawId ?? "").trim();
+  if (!/^\d+$/.test(trimmed)) {
+    return null;
+  }
+  const value = BigInt(trimmed);
+  return value > 0n ? value : null;
+}
+
+export function buildGetEscrowContractCall(
+  contractId: string,
+  escrowId: bigint
+): xdr.Operation {
+  if (!contractId || !StrKey.isValidContract(contractId)) {
+    throw new Error(`Invalid contract ID: "${contractId}"`);
+  }
+  if (escrowId < 0n) {
+    throw new Error("escrowId cannot be negative");
+  }
+  const contract = new Contract(contractId);
+  return contract.call("get_escrow", nativeToScVal(escrowId, { type: "u64" }));
+}
+
+function normalizeEscrowStatus(rawStatus: unknown): OnChainEscrowStatus {
+  const candidate =
+    typeof rawStatus === "string"
+      ? rawStatus
+      : Array.isArray(rawStatus) && rawStatus.length > 0
+        ? String(rawStatus[0])
+        : rawStatus && typeof rawStatus === "object"
+          ? String(
+              (rawStatus as { name?: unknown; tag?: unknown }).name ??
+                (rawStatus as { tag?: unknown }).tag ??
+                ""
+            )
+          : "";
+  if (
+    candidate === "Funded" ||
+    candidate === "Disbursed" ||
+    candidate === "Refunded" ||
+    candidate === "Disputed"
+  ) {
+    return candidate;
+  }
+  return "Funded";
+}
+
+function normalizeAddressField(value: unknown): string {
+  if (typeof value === "string") {
+    return value.trim();
+  }
+  if (value && typeof (value as { toString?: () => string }).toString === "function") {
+    return String((value as { toString: () => string }).toString()).trim();
+  }
+  return "";
+}
+
+function normalizeProfileHashHex(value: unknown): string {
+  if (value instanceof Uint8Array || Buffer.isBuffer(value)) {
+    return Buffer.from(value).toString("hex");
+  }
+  if (typeof value === "string") {
+    return value.trim().replace(/^0x/i, "").toLowerCase();
+  }
+  return "";
+}
+
+export function decodeOnChainEscrow(
+  raw: unknown,
+  id: string
+): OnChainEscrowRecord | null {
+  if (raw === null || raw === undefined) {
+    return null;
+  }
+  let decoded: unknown = raw;
+  if (raw instanceof xdr.ScVal) {
+    try {
+      decoded = scValToNative(raw as xdr.ScVal);
+    } catch {
+      return null;
+    }
+  }
+  if (!decoded || typeof decoded !== "object") {
+    return null;
+  }
+  const obj = decoded as Record<string, unknown>;
+  const payer = normalizeAddressField(obj.payer);
+  const beneficiary = normalizeAddressField(obj.beneficiary);
+  const token = normalizeAddressField(obj.token);
+  if (!payer || !beneficiary || !token) {
+    return null;
+  }
+
+  let amount = 0n;
+  try {
+    amount = BigInt((obj.amount as string | number | bigint | undefined) ?? 0);
+  } catch {
+    return null;
+  }
+
+  let unlockTimestamp = 0n;
+  try {
+    unlockTimestamp = BigInt(
+      (obj.unlock_timestamp ?? obj.unlockTimestamp ?? 0) as string | number | bigint
+    );
+  } catch {
+    unlockTimestamp = 0n;
+  }
+
+  return {
+    id,
+    payer,
+    beneficiary,
+    token,
+    amount,
+    profileHashHex: normalizeProfileHashHex(obj.profile_hash ?? obj.profileHashHex),
+    status: normalizeEscrowStatus(obj.status),
+    unlockTimestamp,
+  };
+}
+
+export function mapOnChainStatusToTimeline(status: OnChainEscrowStatus): EscrowTimelineStatus {
+  return status;
+}
+
+export type ReadSimulationServer = Pick<rpc.Server, "simulateTransaction">;
+
+export async function fetchOnChainEscrow(
+  server: ReadSimulationServer,
+  contractId: string,
+  escrowId: bigint,
+  networkPassphrase: string
+): Promise<OnChainEscrowRecord> {
+  const op = buildGetEscrowContractCall(contractId, escrowId);
+  const source = new Account(SIMULATION_READ_SOURCE, "0");
+  const tx = new TransactionBuilder(source, {
+    fee: "100",
+    networkPassphrase,
+  })
+    .addOperation(op)
+    .setTimeout(30)
+    .build();
+
+  const sim = await server.simulateTransaction(tx);
+  if (rpc.Api.isSimulationError(sim)) {
+    throw new Error(sim.error || "Failed to read escrow from Soroban RPC");
+  }
+  if (!rpc.Api.isSimulationSuccess(sim) || !sim.result?.retval) {
+    throw new Error(`Escrow #${escrowId.toString()} was not returned by Soroban RPC`);
+  }
+  const parsed = decodeOnChainEscrow(sim.result.retval, escrowId.toString());
+  if (!parsed) {
+    throw new Error(`Unable to decode on-chain record for escrow #${escrowId.toString()}`);
+  }
+  return parsed;
+}
 
 export interface EscrowFormData {
   payer: string;
