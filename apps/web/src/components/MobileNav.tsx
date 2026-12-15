@@ -4,8 +4,21 @@ import * as React from "react";
 import Link from "next/link";
 import { usePathname } from "next/navigation";
 import { createPortal } from "react-dom";
-import { Menu, X, LayoutDashboard, PlusCircle, Scale, type LucideIcon } from "lucide-react";
+import { Menu, X, LayoutDashboard, PlusCircle, Scale, Globe, Activity, type LucideIcon } from "lucide-react";
 import { getFocusableElements, trapDialogFocus } from "@/lib/a11y";
+import {
+  DEFAULT_TESTNET_PASSPHRASE,
+  DEFAULT_TESTNET_RPC_URL,
+  NETWORK_PRESETS,
+  detectNetworkLabel,
+  measureRpcHealthLatency,
+  readSavedNetworkPreference,
+  saveNetworkPreference,
+  validateRpcUrl,
+  type NetworkDisplayLabel,
+  type NetworkPresetId,
+  type RpcHealthResult,
+} from "@/lib/config";
 
 /**
  * Responsive mobile navigation + touch optimisations.
@@ -92,7 +105,281 @@ export interface MobileNavProps {
   pathname?: string;
   /** Start open (tests / storybook). */
   defaultOpen?: boolean;
+  /** Show interactive network & RPC pill inside drawer (default true). */
+  showNetworkPill?: boolean;
   className?: string;
+}
+
+export interface NetworkSelectorPillProps {
+  /** Initial RPC URL override (defaults to Testnet RPC). */
+  initialRpcUrl?: string;
+  /** Initial network passphrase override. */
+  initialPassphrase?: string;
+  /** Optional custom latency checker (primarily for testing). */
+  onMeasureLatency?: (rpcUrl: string) => Promise<RpcHealthResult>;
+  /** Optional callback invoked whenever the active network or custom RPC changes. */
+  onNetworkChange?: (next: {
+    preset: NetworkPresetId;
+    label: NetworkDisplayLabel;
+    rpcUrl: string;
+    networkPassphrase: string;
+  }) => void;
+  /** Render taller 48px touch targets inside mobile drawer. */
+  mobileSized?: boolean;
+  className?: string;
+}
+
+export function NetworkSelectorPill({
+  initialRpcUrl = DEFAULT_TESTNET_RPC_URL,
+  initialPassphrase = DEFAULT_TESTNET_PASSPHRASE,
+  onMeasureLatency = measureRpcHealthLatency,
+  onNetworkChange,
+  mobileSized = false,
+  className = "",
+}: NetworkSelectorPillProps) {
+  const [open, setOpen] = React.useState(false);
+  const [selection, setSelection] = React.useState<{
+    rpcUrl: string;
+    networkPassphrase: string;
+  } | null>(null);
+  const [draftUrl, setDraftUrl] = React.useState<string | null>(null);
+  const [checking, setChecking] = React.useState(false);
+  const [health, setHealth] = React.useState<RpcHealthResult | null>(null);
+  const [urlError, setUrlError] = React.useState<string | null>(null);
+
+  const hydrated = React.useSyncExternalStore(
+    noopSubscribe,
+    () => true,
+    () => false
+  );
+  const savedPref = hydrated ? readSavedNetworkPreference() : null;
+  const rpcUrl = selection?.rpcUrl ?? savedPref?.rpcUrl ?? initialRpcUrl;
+  const networkPassphrase =
+    selection?.networkPassphrase ?? savedPref?.networkPassphrase ?? initialPassphrase;
+  const customInput = draftUrl ?? rpcUrl;
+
+  const popoverId = React.useId();
+  const inputId = React.useId();
+  const triggerRef = React.useRef<HTMLButtonElement>(null);
+
+  const activeLabel = detectNetworkLabel(networkPassphrase, rpcUrl);
+
+  const runHealthCheck = React.useCallback(
+    async (targetUrl: string) => {
+      setChecking(true);
+      try {
+        const res = await onMeasureLatency(targetUrl);
+        setHealth(res);
+      } catch (err) {
+        setHealth({
+          ok: false,
+          status: "error",
+          latencyMs: null,
+          error: err instanceof Error ? err.message : String(err),
+        });
+      } finally {
+        setChecking(false);
+      }
+    },
+    [onMeasureLatency]
+  );
+
+  const handleToggle = () => {
+    const nextOpen = !open;
+    setOpen(nextOpen);
+    if (nextOpen) {
+      void runHealthCheck(rpcUrl);
+    }
+  };
+
+  const selectPreset = (presetId: Exclude<NetworkPresetId, "custom">) => {
+    const preset = NETWORK_PRESETS[presetId];
+    setUrlError(null);
+    setSelection({ rpcUrl: preset.rpcUrl, networkPassphrase: preset.networkPassphrase });
+    setDraftUrl(preset.rpcUrl);
+    saveNetworkPreference({
+      preset: preset.id,
+      rpcUrl: preset.rpcUrl,
+      networkPassphrase: preset.networkPassphrase,
+    });
+    onNetworkChange?.({
+      preset: preset.id,
+      label: preset.label,
+      rpcUrl: preset.rpcUrl,
+      networkPassphrase: preset.networkPassphrase,
+    });
+    void runHealthCheck(preset.rpcUrl);
+  };
+
+  const applyCustomRpc = (e: React.FormEvent) => {
+    e.preventDefault();
+    try {
+      const valid = validateRpcUrl(customInput);
+      setUrlError(null);
+      setSelection({ rpcUrl: valid, networkPassphrase });
+      setDraftUrl(valid);
+      const label = detectNetworkLabel(networkPassphrase, valid);
+      const preset: NetworkPresetId =
+        label === "Testnet"
+          ? "testnet"
+          : label === "Futurenet"
+            ? "futurenet"
+            : label === "Mainnet"
+              ? "mainnet"
+              : "custom";
+      saveNetworkPreference({
+        preset,
+        rpcUrl: valid,
+        networkPassphrase,
+      });
+      onNetworkChange?.({
+        preset,
+        label,
+        rpcUrl: valid,
+        networkPassphrase,
+      });
+      void runHealthCheck(valid);
+    } catch (err) {
+      setUrlError(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const handleKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
+    if (e.key === "Escape" && open) {
+      e.stopPropagation();
+      setOpen(false);
+      triggerRef.current?.focus();
+    }
+  };
+
+  const dotClass =
+    health === null
+      ? "bg-primary"
+      : health.ok
+        ? "bg-emerald-500"
+        : "bg-amber-500";
+
+  return (
+    <div className={`relative ${className}`} onKeyDown={handleKeyDown} data-testid="network-selector">
+      <button
+        ref={triggerRef}
+        type="button"
+        onClick={handleToggle}
+        aria-expanded={open}
+        aria-controls={popoverId}
+        aria-label={`Network ${activeLabel}${health?.latencyMs !== null && health?.latencyMs !== undefined ? `, ${health.latencyMs} ms` : ""}, open RPC settings`}
+        data-testid="network-selector-trigger"
+        className={`inline-flex items-center gap-2 rounded-full border border-border bg-input/70 px-3 text-xs font-medium text-foreground transition-colors hover:bg-muted focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary touch-manipulation ${
+          mobileSized ? "w-full justify-between min-h-12 py-2" : "min-h-9 py-1.5"
+        }`}
+      >
+        <span className="inline-flex items-center gap-1.5">
+          <span className={`h-2 w-2 rounded-full ${dotClass}`} aria-hidden="true" />
+          <Globe className="h-3.5 w-3.5 text-muted-foreground" aria-hidden="true" />
+          <span>{activeLabel}</span>
+        </span>
+        {checking ? (
+          <span className="font-mono text-[11px] text-muted-foreground">…</span>
+        ) : health && health.latencyMs !== null ? (
+          <span className="font-mono text-[11px] text-muted-foreground">{health.latencyMs} ms</span>
+        ) : null}
+      </button>
+
+      {open && (
+        <div
+          id={popoverId}
+          role="region"
+          aria-label="Network and RPC settings"
+          data-testid="network-selector-popover"
+          className="absolute right-0 mt-2 w-72 rounded-xl border border-border bg-card p-3 shadow-xl z-[90] space-y-3 text-xs"
+        >
+          <div className="flex items-center justify-between gap-2">
+            <span className="font-semibold text-foreground">Active Network</span>
+            <button
+              type="button"
+              onClick={() => {
+                setOpen(false);
+                triggerRef.current?.focus();
+              }}
+              aria-label="Close network settings"
+              className="inline-flex h-7 w-7 items-center justify-center rounded-lg text-muted-foreground hover:bg-muted hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary"
+            >
+              <X className="h-3.5 w-3.5" aria-hidden="true" />
+            </button>
+          </div>
+
+          <div role="group" aria-label="Network presets" className="grid grid-cols-3 gap-1.5">
+            {(["testnet", "futurenet", "mainnet"] as const).map((id) => {
+              const p = NETWORK_PRESETS[id];
+              const selected = activeLabel === p.label;
+              return (
+                <button
+                  key={id}
+                  type="button"
+                  aria-pressed={selected}
+                  onClick={() => selectPreset(id)}
+                  className={`rounded-lg border px-2 py-1.5 font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary ${
+                    selected
+                      ? "bg-primary/15 border-primary text-primary"
+                      : "border-border text-muted-foreground hover:bg-muted hover:text-foreground"
+                  }`}
+                >
+                  {p.label}
+                </button>
+              );
+            })}
+          </div>
+
+          <form onSubmit={applyCustomRpc} className="space-y-2">
+            <label htmlFor={inputId} className="block text-[11px] font-medium text-muted-foreground">
+              Custom Soroban RPC URL
+            </label>
+            <input
+              id={inputId}
+              type="url"
+              value={customInput}
+              onChange={(e) => setDraftUrl(e.target.value)}
+              placeholder="https://soroban-testnet.stellar.org"
+              aria-invalid={Boolean(urlError)}
+              className="w-full rounded-lg border border-border bg-input px-2.5 py-1.5 font-mono text-[11px] text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary"
+            />
+            {urlError && (
+              <p role="alert" className="text-[11px] text-red-500">
+                {urlError}
+              </p>
+            )}
+            <div className="flex items-center gap-2">
+              <button
+                type="submit"
+                className="flex-1 rounded-lg bg-primary px-2.5 py-1.5 font-medium text-primary-foreground hover:opacity-90 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary"
+              >
+                Apply RPC
+              </button>
+              <button
+                type="button"
+                onClick={() => void runHealthCheck(rpcUrl)}
+                disabled={checking}
+                className="inline-flex items-center gap-1 rounded-lg border border-border px-2.5 py-1.5 font-medium text-foreground hover:bg-muted focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary disabled:opacity-50"
+              >
+                <Activity className="h-3 w-3" aria-hidden="true" />
+                <span>{checking ? "Pinging…" : "Ping"}</span>
+              </button>
+            </div>
+          </form>
+
+          <p role="status" className="font-mono text-[11px] text-muted-foreground border-t border-border pt-2">
+            {checking
+              ? "Checking RPC health…"
+              : health
+                ? health.ok
+                  ? `RPC ${health.status} · ${health.latencyMs ?? 0} ms`
+                  : `RPC ${health.status}${health.error ? `: ${health.error}` : ""}`
+                : `Endpoint: ${rpcUrl}`}
+          </p>
+        </div>
+      )}
+    </div>
+  );
 }
 
 export function MobileNav({
@@ -101,6 +388,7 @@ export function MobileNav({
   footer,
   pathname: pathnameOverride,
   defaultOpen = false,
+  showNetworkPill = true,
   className = "",
 }: MobileNavProps) {
   const routerPathname = usePathname();
@@ -252,6 +540,12 @@ export function MobileNav({
           </ul>
         </nav>
 
+        {showNetworkPill && (
+          <div className="border-t border-border px-4 py-3">
+            <NetworkSelectorPill mobileSized />
+          </div>
+        )}
+
         {footer && <div className="border-t border-border p-4">{footer}</div>}
       </div>
     </>
@@ -328,37 +622,42 @@ export function StickyActionHeader({ className = "", children, ...rest }: React.
 export function DesktopNav({
   items = DEFAULT_NAV_ITEMS,
   pathname: pathnameOverride,
+  showNetworkPill = true,
   className = "",
 }: {
   items?: NavItem[];
   pathname?: string;
+  showNetworkPill?: boolean;
   className?: string;
 }) {
   const routerPathname = usePathname();
   const pathname = pathnameOverride ?? routerPathname;
 
   return (
-    <nav aria-label="Primary" className={`hidden md:flex items-center gap-1 ${className}`}>
-      {items.map((item) => {
-        const active = isNavItemActive(item.href, pathname);
-        const Icon = item.icon;
-        return (
-          <Link
-            key={item.href}
-            href={item.href}
-            aria-current={active ? "page" : undefined}
-            className={`inline-flex items-center gap-2 rounded-xl px-3 py-2 text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary ${
-              active
-                ? "bg-primary/15 text-primary border border-primary/25 font-semibold"
-                : "text-muted-foreground hover:text-foreground hover:bg-muted/60 border border-transparent"
-            }`}
-          >
-            {Icon && <Icon className="h-4 w-4 shrink-0" aria-hidden="true" />}
-            <span>{item.label}</span>
-          </Link>
-        );
-      })}
-    </nav>
+    <div className={`hidden md:flex items-center gap-2 ${className}`}>
+      <nav aria-label="Primary" className="flex items-center gap-1">
+        {items.map((item) => {
+          const active = isNavItemActive(item.href, pathname);
+          const Icon = item.icon;
+          return (
+            <Link
+              key={item.href}
+              href={item.href}
+              aria-current={active ? "page" : undefined}
+              className={`inline-flex items-center gap-2 rounded-xl px-3 py-2 text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary ${
+                active
+                  ? "bg-primary/15 text-primary border border-primary/25 font-semibold"
+                  : "text-muted-foreground hover:text-foreground hover:bg-muted/60 border border-transparent"
+              }`}
+            >
+              {Icon && <Icon className="h-4 w-4 shrink-0" aria-hidden="true" />}
+              <span>{item.label}</span>
+            </Link>
+          );
+        })}
+      </nav>
+      {showNetworkPill && <NetworkSelectorPill />}
+    </div>
   );
 }
 
