@@ -14,7 +14,9 @@ import {
   Account,
   Address,
   Contract,
+  Keypair,
   Operation,
+  rpc,
   StrKey,
   TransactionBuilder,
   nativeToScVal,
@@ -26,6 +28,19 @@ import { createEscrowEventIterator } from "./events";
 import type { EscrowEvent, WatchEscrowOptions } from "./events";
 import { validateNetworkConfig, validateRpcUrl } from "./config";
 import type { NetworkName } from "./config";
+import { parseContractError } from "./errors";
+import {
+  buildGetKycAttestationArgs,
+  buildRegisterKycOracleArgs,
+  buildVerifyKycAttestationArgs,
+  scValToOnChainKycAttestation,
+} from "./kyc";
+import type {
+  GetKycAttestationOptions,
+  OnChainKycAttestation,
+  RegisterKycOracleParams,
+  VerifyKycAttestationParams,
+} from "./kyc";
 
 /**
  * Connection and network settings required by {@link EscrowGateClient}.
@@ -594,6 +609,130 @@ export class EscrowGateClient {
   }
 
   /**
+   * Builds arguments for the contract's `register_kyc_oracle` method.
+   *
+   * @param params - Admin caller, 32-byte oracle public key, and trust status.
+   * @returns ScVal arguments in contract call order.
+   * @throws {Error} If the caller address, oracle public key, or trust flag is invalid.
+   */
+  public buildRegisterKycOracleTx(params: RegisterKycOracleParams): xdr.ScVal[] {
+    return buildRegisterKycOracleArgs(params);
+  }
+
+  /**
+   * Builds an invocation operation for `register_kyc_oracle`.
+   *
+   * @param params - Admin caller, 32-byte oracle public key, and trust status.
+   * @returns An operation ready to be added to a `TransactionBuilder`.
+   * @throws {Error} If any parameter fails validation.
+   */
+  public registerKycOracle(params: RegisterKycOracleParams): xdr.Operation {
+    return this.buildOperation(
+      "register_kyc_oracle",
+      this.buildRegisterKycOracleTx(params)
+    );
+  }
+
+  /**
+   * Builds arguments for the contract's `verify_kyc_attestation` method.
+   *
+   * @param params - User address, 32-byte profile hash, attestation timestamp,
+   *   64-byte signature, and 32-byte oracle public key.
+   * @returns ScVal arguments in contract call order.
+   * @throws {Error} If any address, byte width, or `u64` timestamp is invalid.
+   */
+  public buildVerifyKycAttestationTx(
+    params: VerifyKycAttestationParams
+  ): xdr.ScVal[] {
+    return buildVerifyKycAttestationArgs(params);
+  }
+
+  /**
+   * Builds an invocation operation for `verify_kyc_attestation`.
+   *
+   * @param params - User address, 32-byte profile hash, attestation timestamp,
+   *   64-byte signature, and 32-byte oracle public key.
+   * @returns An operation ready to be added to a `TransactionBuilder`.
+   * @throws {Error} If any parameter fails validation.
+   */
+  public verifyKycAttestation(
+    params: VerifyKycAttestationParams
+  ): xdr.Operation {
+    return this.buildOperation(
+      "verify_kyc_attestation",
+      this.buildVerifyKycAttestationTx(params)
+    );
+  }
+
+  /**
+   * Builds arguments for the contract's `get_kyc_attestation` query.
+   *
+   * @param user - Stellar address (`G...` or `C...`) to look up.
+   * @returns ScVal arguments containing the user address.
+   * @throws {Error} If `user` is not a valid Stellar address.
+   */
+  public buildGetKycAttestationTx(user: string): xdr.ScVal[] {
+    return buildGetKycAttestationArgs(user);
+  }
+
+  /**
+   * Queries the stored on-chain KYC attestation for `user` via Soroban RPC simulation.
+   *
+   * @param user - Stellar address (`G...` or `C...`) whose KYC attestation to fetch.
+   * @param options - Optional injectable RPC server and source account override.
+   * @returns Decoded {@link OnChainKycAttestation} record.
+   * @throws {ContractError} When the contract rejects the lookup (for example `KycNotVerified`).
+   * @throws {Error} When inputs are invalid or the RPC simulation returns no result.
+   */
+  public async getKycAttestation(
+    user: string,
+    options: GetKycAttestationOptions = {}
+  ): Promise<OnChainKycAttestation> {
+    if (options === null || typeof options !== "object" || Array.isArray(options)) {
+      throw new TypeError("options must be an object");
+    }
+    const sourceAccount = options.sourceAccount ?? Keypair.random().publicKey();
+    if (
+      typeof sourceAccount !== "string" ||
+      sourceAccount.trim() !== sourceAccount ||
+      !StrKey.isValidEd25519PublicKey(sourceAccount)
+    ) {
+      throw new Error(`Invalid sourceAccount address: ${String(sourceAccount)}`);
+    }
+
+    const args = this.buildGetKycAttestationTx(user);
+    const transaction = new TransactionBuilder(new Account(sourceAccount, "0"), {
+      fee: "100",
+      networkPassphrase: this.config.networkPassphrase,
+    })
+      .addOperation(this.buildOperation("get_kyc_attestation", args))
+      .setTimeout(30)
+      .build();
+
+    const server =
+      options.server ??
+      new rpc.Server(this.config.rpcUrl, {
+        allowHttp: this.config.rpcUrl.startsWith("http://"),
+      });
+    const response = await server.simulateTransaction(transaction);
+    if (rpc.Api.isSimulationError(response)) {
+      const contractError = parseContractError(response, {
+        contractId: this.config.contractId,
+      });
+      if (contractError) {
+        throw contractError;
+      }
+      throw new Error(`get_kyc_attestation simulation failed: ${response.error}`);
+    }
+
+    const retval = "result" in response ? response.result?.retval : undefined;
+    if (!retval) {
+      throw new Error("get_kyc_attestation simulation returned no result");
+    }
+    return scValToOnChainKycAttestation(retval);
+  }
+
+  /**
    * Creates a Soroban contract invocation operation for a supported method.
    *
    * @param method - Contract method name to invoke.
@@ -613,7 +752,10 @@ export class EscrowGateClient {
       | "get_counter"
       | "get_admin"
       | "get_treasury"
-      | "get_fee_bps",
+      | "get_fee_bps"
+      | "register_kyc_oracle"
+      | "verify_kyc_attestation"
+      | "get_kyc_attestation",
     args: xdr.ScVal[]
   ): xdr.Operation {
     return this.contract.call(method, ...args);
