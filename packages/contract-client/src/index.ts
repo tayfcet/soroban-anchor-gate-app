@@ -24,7 +24,13 @@ import {
 import { createHash } from "crypto";
 import { createEscrowEventIterator } from "./events";
 import type { EscrowEvent, WatchEscrowOptions } from "./events";
-import { validateNetworkConfig, validateRpcUrl } from "./config";
+import {
+  normalizeHorizonUrl,
+  normalizeRpcUrl,
+  validateHorizonUrl,
+  validateNetworkConfig,
+  validateRpcUrl,
+} from "./config";
 import type { NetworkName } from "./config";
 
 /**
@@ -41,6 +47,8 @@ export interface ClientConfig {
   network?: NetworkName;
   /** Soroban RPC endpoint used to simulate and submit transactions. */
   rpcUrl: string;
+  /** Optional Horizon API endpoint associated with the network. */
+  horizonUrl?: string;
   /** Stellar network passphrase, for example `Test SDF Network ; September 2015`. */
   networkPassphrase: string;
 }
@@ -193,6 +201,9 @@ export function validateClientConfig(config: ClientConfig): void {
     throw new Error(`Invalid contract ID format: ${config.contractId}`);
   }
   validateRpcUrl(config.rpcUrl);
+  if (config.horizonUrl !== undefined) {
+    validateHorizonUrl(config.horizonUrl);
+  }
   if (
     typeof config.networkPassphrase !== "string" ||
     config.networkPassphrase.trim() === ""
@@ -331,15 +342,25 @@ export class EscrowGateClient {
   /** Stellar SDK contract wrapper bound to {@link ClientConfig.contractId}. */
   public readonly contract: Contract;
 
+  /** Normalized connection and network settings for this client instance. */
+  public readonly config: ClientConfig;
+
   /**
    * Creates a client and validates the supplied configuration.
    *
    * @param config - Contract ID, RPC URL, and network passphrase.
    * @throws {Error} If the configuration is invalid.
    */
-  constructor(public readonly config: ClientConfig) {
+  constructor(config: ClientConfig) {
     validateClientConfig(config);
-    this.contract = new Contract(config.contractId);
+    this.config = {
+      ...config,
+      rpcUrl: normalizeRpcUrl(config.rpcUrl),
+      ...(config.horizonUrl === undefined
+        ? {}
+        : { horizonUrl: normalizeHorizonUrl(config.horizonUrl) }),
+    };
+    this.contract = new Contract(this.config.contractId);
   }
 
   /**
@@ -688,9 +709,12 @@ export {
   createClientConfig,
   createNetworkConfig,
   MAINNET,
+  normalizeHorizonUrl,
+  normalizeRpcUrl,
   STANDALONE,
   TESTNET,
   validateNetworkConfig,
+  ValidationError,
 } from "./config";
 export type {
   NetworkConfig,

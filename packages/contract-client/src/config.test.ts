@@ -12,10 +12,13 @@ import {
   createNetworkConfig,
   EscrowGateClient,
   MAINNET,
+  normalizeHorizonUrl,
+  normalizeRpcUrl,
   STANDALONE,
   TESTNET,
   validateClientConfig,
   validateNetworkConfig,
+  ValidationError,
   type NetworkName,
 } from "./index";
 
@@ -226,5 +229,155 @@ describe("network configuration", () => {
 
     assert.doesNotThrow(() => validateClientConfig(legacyConfig));
     assert.equal(new EscrowGateClient(legacyConfig).config.network, undefined);
+  });
+
+  test("normalizes single and multiple trailing slashes on rpcUrl and horizonUrl", () => {
+    assert.equal(
+      normalizeRpcUrl("https://soroban-testnet.stellar.org/"),
+      "https://soroban-testnet.stellar.org"
+    );
+    assert.equal(
+      normalizeRpcUrl("https://soroban-testnet.stellar.org///"),
+      "https://soroban-testnet.stellar.org"
+    );
+    assert.equal(
+      normalizeRpcUrl("http://localhost:8000/soroban/rpc/"),
+      "http://localhost:8000/soroban/rpc"
+    );
+    assert.equal(
+      normalizeRpcUrl("http://localhost:8000/soroban/rpc///"),
+      "http://localhost:8000/soroban/rpc"
+    );
+    assert.equal(
+      normalizeRpcUrl("https://rpc.example.test:8443/v2/rpc//?api_key=demo#frag"),
+      "https://rpc.example.test:8443/v2/rpc?api_key=demo#frag"
+    );
+    assert.equal(
+      normalizeRpcUrl("http://[::1]:8000/soroban/rpc/"),
+      "http://[::1]:8000/soroban/rpc"
+    );
+
+    assert.equal(
+      normalizeHorizonUrl("https://horizon-testnet.stellar.org/"),
+      "https://horizon-testnet.stellar.org"
+    );
+    assert.equal(
+      normalizeHorizonUrl("https://horizon.example.test:8443/custom///"),
+      "https://horizon.example.test:8443/custom"
+    );
+
+    const networkConfig = createNetworkConfig("testnet", {
+      rpcUrl: "https://rpc.example.test:8443/soroban/rpc///",
+      horizonUrl: "https://horizon.example.test:9443/v1///",
+    });
+    assert.equal(
+      networkConfig.rpcUrl,
+      "https://rpc.example.test:8443/soroban/rpc"
+    );
+    assert.equal(
+      networkConfig.horizonUrl,
+      "https://horizon.example.test:9443/v1"
+    );
+
+    const clientConfig = createClientConfig({
+      network: "testnet",
+      rpcUrl: "https://soroban-testnet.stellar.org//",
+      horizonUrl: "https://horizon-testnet.stellar.org///",
+      networkPassphrase: Networks.TESTNET,
+      contractId: expectedTestnetContractId,
+    });
+    assert.equal(clientConfig.rpcUrl, "https://soroban-testnet.stellar.org");
+    assert.equal(clientConfig.horizonUrl, "https://horizon-testnet.stellar.org");
+
+    const client = new EscrowGateClient({
+      contractId: expectedTestnetContractId,
+      rpcUrl: "http://127.0.0.1:8000/soroban/rpc///",
+      horizonUrl: "http://127.0.0.1:8000///",
+      networkPassphrase: Networks.TESTNET,
+    });
+    assert.equal(client.config.rpcUrl, "http://127.0.0.1:8000/soroban/rpc");
+    assert.equal(client.config.horizonUrl, "http://127.0.0.1:8000");
+  });
+
+  test("rejects empty, whitespace, non-HTTP(S), and malformed URLs with ValidationError", () => {
+    const invalidUrls = [
+      "",
+      " ",
+      "   \t\n  ",
+      " https://rpc.example.test",
+      "https://rpc.example.test ",
+      "https://rpc. example.test",
+      "https://rpc.example.test\n",
+      "not a URL",
+      "/relative/path",
+      "soroban-testnet.stellar.org",
+      "http//missing-colon.example",
+      "https://",
+      "https://:8000/rpc",
+      "ftp://rpc.example.test",
+      "ws://rpc.example.test",
+      "wss://rpc.example.test",
+      "file:///etc/passwd",
+      "javascript:alert(1)",
+    ];
+
+    for (const badUrl of invalidUrls) {
+      assert.throws(
+        () => normalizeRpcUrl(badUrl),
+        (err: unknown) =>
+          err instanceof ValidationError &&
+          err instanceof Error &&
+          err.name === "ValidationError" &&
+          err.field === "rpcUrl" &&
+          /RPC URL/i.test(err.message)
+      );
+      assert.throws(
+        () => normalizeHorizonUrl(badUrl),
+        (err: unknown) =>
+          err instanceof ValidationError &&
+          err instanceof Error &&
+          err.name === "ValidationError" &&
+          err.field === "horizonUrl" &&
+          /Horizon URL/i.test(err.message)
+      );
+      assert.throws(
+        () => createNetworkConfig("testnet", { rpcUrl: badUrl }),
+        (err: unknown) => err instanceof ValidationError
+      );
+      assert.throws(
+        () => createNetworkConfig("testnet", { horizonUrl: badUrl }),
+        (err: unknown) => err instanceof ValidationError
+      );
+      assert.throws(
+        () =>
+          validateClientConfig({
+            contractId: expectedTestnetContractId,
+            rpcUrl: badUrl,
+            networkPassphrase: Networks.TESTNET,
+          }),
+        (err: unknown) => err instanceof ValidationError
+      );
+      assert.throws(
+        () =>
+          validateClientConfig({
+            contractId: expectedTestnetContractId,
+            rpcUrl: "https://soroban-testnet.stellar.org",
+            horizonUrl: badUrl,
+            networkPassphrase: Networks.TESTNET,
+          }),
+        (err: unknown) => err instanceof ValidationError
+      );
+    }
+
+    for (const nonString of [null, undefined, 123, {}]) {
+      assert.throws(
+        () => normalizeRpcUrl(nonString),
+        (err: unknown) => err instanceof ValidationError
+      );
+      assert.throws(
+        () => normalizeHorizonUrl(nonString),
+        (err: unknown) => err instanceof ValidationError
+      );
+    }
   });
 });
