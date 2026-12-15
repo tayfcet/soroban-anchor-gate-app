@@ -1,9 +1,14 @@
 import assert from "node:assert";
 import { test, describe } from "node:test";
 import {
+  DEFAULT_SEP38_TIMEOUT_MS,
   discoverAnchorQuoteServer,
   getAnchorExchangeQuote,
   parseAnchorQuoteServerFromToml,
+  Sep38AbortError,
+  Sep38Error,
+  Sep38NetworkError,
+  Sep38TimeoutError,
 } from "./sep38";
 
 type FetchInput = Parameters<typeof fetch>[0];
@@ -383,5 +388,293 @@ describe("getAnchorExchangeQuote", () => {
       }),
       /must be a JSON object/
     );
+  });
+
+  test("uses default 10_000ms timeout and clears timeout timer on completion", async () => {
+    assert.strictEqual(DEFAULT_SEP38_TIMEOUT_MS, 10_000);
+
+    const origSetTimeout = globalThis.setTimeout;
+    const origClearTimeout = globalThis.clearTimeout;
+    const recordedDelays: number[] = [];
+    const activeTimers = new Set<ReturnType<typeof setTimeout>>();
+
+    globalThis.setTimeout = ((
+      fn: (...args: unknown[]) => void,
+      ms?: number,
+      ...args: unknown[]
+    ) => {
+      const handle = origSetTimeout(fn, ms, ...args);
+      if (typeof ms === "number") {
+        recordedDelays.push(ms);
+        activeTimers.add(handle);
+      }
+      return handle;
+    }) as typeof setTimeout;
+
+    globalThis.clearTimeout = ((handle?: ReturnType<typeof setTimeout>) => {
+      if (handle !== undefined) {
+        activeTimers.delete(handle);
+      }
+      return origClearTimeout(handle);
+    }) as typeof clearTimeout;
+
+    try {
+      const { fetch } = mockFetch((url) =>
+        url.includes("stellar.toml")
+          ? { body: toml }
+          : { body: JSON.stringify(pricePayload) }
+      );
+      const quote = await getAnchorExchangeQuote(
+        "anchor.test",
+        "iso4217:USD",
+        usdc,
+        "102.00",
+        { fetch }
+      );
+      assert.strictEqual(quote.buyAmount, "100.00");
+      assert.deepStrictEqual(recordedDelays, [10_000, 10_000]);
+      assert.strictEqual(activeTimers.size, 0);
+    } finally {
+      for (const handle of activeTimers) {
+        origClearTimeout(handle);
+      }
+      globalThis.setTimeout = origSetTimeout;
+      globalThis.clearTimeout = origClearTimeout;
+    }
+  });
+
+  test("rejects with Sep38TimeoutError when custom timeout expires during fetch or body read", async () => {
+    const controller = new AbortController();
+    let activeListeners = 0;
+    const origAdd = controller.signal.addEventListener.bind(controller.signal);
+    const origRemove = controller.signal.removeEventListener.bind(controller.signal);
+    controller.signal.addEventListener = ((...args: Parameters<AbortSignal["addEventListener"]>) => {
+      activeListeners += 1;
+      return origAdd(...args);
+    }) as AbortSignal["addEventListener"];
+    controller.signal.removeEventListener = ((...args: Parameters<AbortSignal["removeEventListener"]>) => {
+      activeListeners -= 1;
+      return origRemove(...args);
+    }) as AbortSignal["removeEventListener"];
+
+    // Timeout during fetch (even if fetch does not subscribe to init.signal)
+    const hangingFetch = ((async (_input: FetchInput, init?: FetchInit) => {
+      assert.ok(init?.signal instanceof AbortSignal);
+      return await new Promise<Response>(() => {});
+    }) as unknown) as typeof fetch;
+
+    await assert.rejects(
+      getAnchorExchangeQuote("anchor.test", "iso4217:USD", usdc, "10", {
+        fetch: hangingFetch,
+        timeoutMs: 25,
+        signal: controller.signal,
+      }),
+      (error: unknown) =>
+        error instanceof Sep38TimeoutError &&
+        error instanceof Sep38Error &&
+        error.kind === "timeout" &&
+        error.timeoutMs === 25 &&
+        /timed out after 25ms/i.test(error.message)
+    );
+    assert.strictEqual(activeListeners, 0);
+
+    // Timeout while reading price response body after fast discovery
+    const hangingBodyFetch = (async (input: FetchInput) => {
+      const url = String(input);
+      if (url.includes("stellar.toml")) {
+        return {
+          ok: true,
+          status: 200,
+          statusText: "OK",
+          text: async () => toml,
+        } as Response;
+      }
+      return {
+        ok: true,
+        status: 200,
+        statusText: "OK",
+        text: () => new Promise<string>(() => {}),
+      } as Response;
+    }) as typeof fetch;
+
+    await assert.rejects(
+      getAnchorExchangeQuote("anchor.test", "iso4217:USD", usdc, "10", {
+        fetch: hangingBodyFetch,
+        timeoutMs: 25,
+      }),
+      (error: unknown) =>
+        error instanceof Sep38TimeoutError &&
+        error.kind === "timeout" &&
+        error.timeoutMs === 25
+    );
+  });
+
+  test("rejects immediately on pre-aborted signal without calling fetch", async () => {
+    const controller = new AbortController();
+    controller.abort("pre-aborted");
+
+    let calls = 0;
+    const fetchImpl = (async () => {
+      calls += 1;
+      return { ok: true, status: 200, statusText: "OK", text: async () => toml } as Response;
+    }) as typeof fetch;
+
+    await assert.rejects(
+      getAnchorExchangeQuote("anchor.test", "iso4217:USD", usdc, "10", {
+        fetch: fetchImpl,
+        signal: controller.signal,
+      }),
+      (error: unknown) =>
+        error instanceof Sep38AbortError &&
+        error instanceof Sep38Error &&
+        error.kind === "abort" &&
+        /aborted/i.test(error.message)
+    );
+    assert.strictEqual(calls, 0);
+  });
+
+  test("cancels mid-request on caller abort, cleans up timeout timer and listener", async () => {
+    const controller = new AbortController();
+    let activeListeners = 0;
+    const origAdd = controller.signal.addEventListener.bind(controller.signal);
+    const origRemove = controller.signal.removeEventListener.bind(controller.signal);
+    controller.signal.addEventListener = ((...args: Parameters<AbortSignal["addEventListener"]>) => {
+      activeListeners += 1;
+      return origAdd(...args);
+    }) as AbortSignal["addEventListener"];
+    controller.signal.removeEventListener = ((...args: Parameters<AbortSignal["removeEventListener"]>) => {
+      activeListeners -= 1;
+      return origRemove(...args);
+    }) as AbortSignal["removeEventListener"];
+
+    const origSetTimeout = globalThis.setTimeout;
+    const origClearTimeout = globalThis.clearTimeout;
+    const longTimers = new Set<ReturnType<typeof setTimeout>>();
+
+    globalThis.setTimeout = ((
+      fn: (...args: unknown[]) => void,
+      ms?: number,
+      ...args: unknown[]
+    ) => {
+      const handle = origSetTimeout(fn, ms, ...args);
+      if (typeof ms === "number" && ms >= 30_000) {
+        longTimers.add(handle);
+      }
+      return handle;
+    }) as typeof setTimeout;
+
+    globalThis.clearTimeout = ((handle?: ReturnType<typeof setTimeout>) => {
+      if (handle !== undefined) {
+        longTimers.delete(handle);
+      }
+      return origClearTimeout(handle);
+    }) as typeof clearTimeout;
+
+    try {
+      let abortedInnerSignal = false;
+      const slowPriceFetch = (async (input: FetchInput, init?: FetchInit) => {
+        const url = String(input);
+        if (url.includes("stellar.toml")) {
+          return {
+            ok: true,
+            status: 200,
+            statusText: "OK",
+            text: async () => toml,
+          } as Response;
+        }
+        return await new Promise<Response>((_resolve, reject) => {
+          init?.signal?.addEventListener(
+            "abort",
+            () => {
+              abortedInnerSignal = true;
+              const err = new Error("aborted");
+              err.name = "AbortError";
+              reject(err);
+            },
+            { once: true }
+          );
+          origSetTimeout(() => controller.abort(), 15);
+        });
+      }) as typeof fetch;
+
+      const startedAt = Date.now();
+      await assert.rejects(
+        getAnchorExchangeQuote("anchor.test", "iso4217:USD", usdc, "10", {
+          fetch: slowPriceFetch,
+          timeoutMs: 60_000,
+          signal: controller.signal,
+        }),
+        (error: unknown) =>
+          error instanceof Sep38AbortError &&
+          error instanceof Sep38Error &&
+          error.kind === "abort"
+      );
+      assert.ok(Date.now() - startedAt < 1_000);
+      assert.strictEqual(abortedInnerSignal, true);
+      assert.strictEqual(longTimers.size, 0);
+      assert.strictEqual(activeListeners, 0);
+    } finally {
+      for (const handle of longTimers) {
+        origClearTimeout(handle);
+      }
+      globalThis.setTimeout = origSetTimeout;
+      globalThis.clearTimeout = origClearTimeout;
+    }
+  });
+
+  test("throws Sep38NetworkError on transport/stream failures and rejects invalid timeoutMs", async () => {
+    const rootCause = new TypeError("fetch failed: ECONNREFUSED");
+    const failingFetch = (async () => {
+      throw rootCause;
+    }) as typeof fetch;
+
+    await assert.rejects(
+      getAnchorExchangeQuote("anchor.test", "iso4217:USD", usdc, "10", {
+        fetch: failingFetch,
+      }),
+      (error: unknown) =>
+        error instanceof Sep38NetworkError &&
+        error instanceof Sep38Error &&
+        error.kind === "network" &&
+        error.cause === rootCause &&
+        /ECONNREFUSED/.test(error.message)
+    );
+
+    const brokenBodyFetch = (async (input: FetchInput) => {
+      const url = String(input);
+      if (url.includes("stellar.toml")) {
+        return { ok: true, status: 200, statusText: "OK", text: async () => toml } as Response;
+      }
+      return {
+        ok: true,
+        status: 200,
+        statusText: "OK",
+        text: async (): Promise<string> => {
+          throw new Error("socket hang up");
+        },
+      } as Response;
+    }) as typeof fetch;
+
+    await assert.rejects(
+      getAnchorExchangeQuote("anchor.test", "iso4217:USD", usdc, "10", {
+        fetch: brokenBodyFetch,
+      }),
+      (error: unknown) =>
+        error instanceof Sep38NetworkError &&
+        error.kind === "network" &&
+        /socket hang up/.test(error.message)
+    );
+
+    const { fetch, calls } = mockFetch(() => ({ body: toml }));
+    for (const badTimeout of [0, -100, Number.NaN, Number.POSITIVE_INFINITY]) {
+      await assert.rejects(
+        getAnchorExchangeQuote("anchor.test", "iso4217:USD", usdc, "10", {
+          fetch,
+          timeoutMs: badTimeout,
+        }),
+        /timeoutMs/
+      );
+    }
+    assert.strictEqual(calls.length, 0);
   });
 });

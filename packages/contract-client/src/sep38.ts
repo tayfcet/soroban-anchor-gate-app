@@ -13,6 +13,107 @@
  */
 
 /**
+ * Default HTTP request timeout in milliseconds for SEP-38 discovery and price
+ * requests.
+ */
+export const DEFAULT_SEP38_TIMEOUT_MS = 10_000;
+
+/** Failure category for SEP-38 HTTP transport, timeout, and abort errors. */
+export type Sep38ErrorKind = "timeout" | "abort" | "network";
+
+/**
+ * Base error class for SEP-38 HTTP transport, timeout, and cancellation
+ * failures.
+ */
+export class Sep38Error extends Error {
+  /** Machine-readable category describing why the request failed. */
+  public readonly kind: Sep38ErrorKind;
+
+  /** Target request URL associated with the failure, when available. */
+  public readonly url?: string;
+
+  /**
+   * Creates a typed SEP-38 request error.
+   *
+   * @param message - Human-readable error description.
+   * @param kind - Failure category (`"timeout"`, `"abort"`, or `"network"`).
+   * @param options - Optional target URL and underlying cause.
+   */
+  constructor(
+    message: string,
+    kind: Sep38ErrorKind,
+    options: { url?: string; cause?: unknown } = {}
+  ) {
+    super(message, { cause: options.cause });
+    this.name = "Sep38Error";
+    this.kind = kind;
+    this.url = options.url;
+  }
+}
+
+/** Raised when a SEP-38 HTTP request exceeds its configured `timeoutMs`. */
+export class Sep38TimeoutError extends Sep38Error {
+  /** Timeout threshold in milliseconds that expired. */
+  public readonly timeoutMs: number;
+
+  /**
+   * Creates a SEP-38 timeout error.
+   *
+   * @param timeoutMs - Configured timeout duration in milliseconds.
+   * @param url - Request URL that timed out, when known.
+   * @param cause - Optional underlying abort/timeout error.
+   */
+  constructor(timeoutMs: number, url?: string, cause?: unknown) {
+    super(
+      `SEP-38 request${url ? ` to ${url}` : ""} timed out after ${timeoutMs}ms`,
+      "timeout",
+      { url, cause }
+    );
+    this.name = "Sep38TimeoutError";
+    this.timeoutMs = timeoutMs;
+  }
+}
+
+/** Raised when a SEP-38 HTTP request is cancelled via `AbortSignal`. */
+export class Sep38AbortError extends Sep38Error {
+  /**
+   * Creates a SEP-38 abort error.
+   *
+   * @param url - Request URL that was aborted, when known.
+   * @param cause - Optional abort reason or underlying `AbortError`.
+   */
+  constructor(url?: string, cause?: unknown) {
+    const detail =
+      cause instanceof Error && cause.message
+        ? `: ${cause.message}`
+        : typeof cause === "string" && cause.trim() !== ""
+          ? `: ${cause}`
+          : "";
+    super(
+      `SEP-38 request${url ? ` to ${url}` : ""} was aborted${detail}`,
+      "abort",
+      { url, cause }
+    );
+    this.name = "Sep38AbortError";
+  }
+}
+
+/** Raised when a SEP-38 HTTP request fails due to a network or read error. */
+export class Sep38NetworkError extends Sep38Error {
+  /**
+   * Creates a SEP-38 network error.
+   *
+   * @param message - Descriptive network failure message.
+   * @param url - Request URL that failed, when known.
+   * @param cause - Optional underlying transport or stream read error.
+   */
+  constructor(message: string, url?: string, cause?: unknown) {
+    super(message, "network", { url, cause });
+    this.name = "Sep38NetworkError";
+  }
+}
+
+/**
  * Fee line item returned by a SEP-38 price or quote response.
  */
 export interface Sep38FeeDetail {
@@ -89,6 +190,11 @@ export interface AnchorQuoteRequestOptions {
   headers?: Record<string, string>;
   /** Optional abort signal used to cancel discovery and quote requests. */
   signal?: AbortSignal;
+  /**
+   * Optional HTTP timeout in milliseconds applied per discovery or quote request.
+   * Defaults to {@link DEFAULT_SEP38_TIMEOUT_MS} (`10_000`).
+   */
+  timeoutMs?: number;
 }
 
 interface RequestResult {
@@ -379,43 +485,130 @@ function parseQuote(
   };
 }
 
+function resolveTimeoutMs(timeoutMs: number | undefined): number {
+  const resolved = timeoutMs ?? DEFAULT_SEP38_TIMEOUT_MS;
+  if (
+    typeof resolved !== "number" ||
+    !Number.isFinite(resolved) ||
+    resolved <= 0
+  ) {
+    throw new RangeError("timeoutMs must be a positive finite number");
+  }
+  return resolved;
+}
+
 async function request(
   fetchImpl: typeof fetch,
   url: URL,
   options: AnchorQuoteRequestOptions,
   accept: string
 ): Promise<RequestResult> {
-  let response: Response;
-  try {
-    response = await fetchImpl(url, {
-      method: "GET",
-      headers: {
-        Accept: accept,
-        ...(options.authToken === undefined
-          ? {}
-          : { Authorization: `Bearer ${options.authToken}` }),
-        ...options.headers,
-      },
-      signal: options.signal,
-    });
-  } catch (error) {
-    const detail = error instanceof Error ? error.message : String(error);
-    throw new Error(`Request to ${url.toString()} failed: ${detail}`);
+  const targetUrl = url.toString();
+  const timeoutMs = resolveTimeoutMs(options.timeoutMs);
+  const callerSignal = options.signal;
+
+  if (callerSignal?.aborted) {
+    throw new Sep38AbortError(targetUrl, callerSignal.reason);
   }
 
-  let body: string;
-  try {
-    body = await response.text();
-  } catch (error) {
-    const detail = error instanceof Error ? error.message : String(error);
-    throw new Error(`Failed to read response from ${url.toString()}: ${detail}`);
+  const controller = new AbortController();
+  let abortOrigin: "timeout" | "caller" | null = null;
+  let rejectOnAbort: ((error: Error) => void) | undefined;
+
+  const abortPromise = new Promise<never>((_resolve, reject) => {
+    rejectOnAbort = reject;
+  });
+  // Prevent unhandled rejection if abort fires synchronously or outside race windows.
+  abortPromise.catch(() => {});
+
+  let onCallerAbort: (() => void) | undefined;
+  if (callerSignal) {
+    onCallerAbort = () => {
+      if (abortOrigin !== null) return;
+      abortOrigin = "caller";
+      const abortErr = new Sep38AbortError(targetUrl, callerSignal.reason);
+      controller.abort(callerSignal.reason ?? abortErr);
+      rejectOnAbort?.(abortErr);
+    };
+    callerSignal.addEventListener("abort", onCallerAbort, { once: true });
   }
 
-  return {
-    status: response.status,
-    statusText: response.statusText,
-    body,
+  const timer = setTimeout(() => {
+    if (abortOrigin !== null) return;
+    abortOrigin = "timeout";
+    const timeoutErr = new Sep38TimeoutError(timeoutMs, targetUrl);
+    controller.abort(timeoutErr);
+    rejectOnAbort?.(timeoutErr);
+  }, timeoutMs);
+
+  const mapRequestError = (error: unknown, phase: "fetch" | "read"): Error => {
+    if (error instanceof Sep38Error) {
+      return error;
+    }
+    if (abortOrigin === "timeout") {
+      return new Sep38TimeoutError(timeoutMs, targetUrl, error);
+    }
+    if (abortOrigin === "caller" || callerSignal?.aborted) {
+      return new Sep38AbortError(
+        targetUrl,
+        callerSignal?.reason ?? error
+      );
+    }
+    if (error instanceof Error && error.name === "AbortError") {
+      return new Sep38AbortError(targetUrl, error);
+    }
+    const detail = error instanceof Error ? error.message : String(error);
+    return new Sep38NetworkError(
+      phase === "fetch"
+        ? `Request to ${targetUrl} failed: ${detail}`
+        : `Failed to read response from ${targetUrl}: ${detail}`,
+      targetUrl,
+      error
+    );
   };
+
+  try {
+    let response: Response;
+    try {
+      const fetchPromise = Promise.resolve(
+        fetchImpl(url, {
+          method: "GET",
+          headers: {
+            Accept: accept,
+            ...(options.authToken === undefined
+              ? {}
+              : { Authorization: `Bearer ${options.authToken}` }),
+            ...options.headers,
+          },
+          signal: controller.signal,
+        })
+      );
+      fetchPromise.catch(() => {});
+      response = await Promise.race([fetchPromise, abortPromise]);
+    } catch (error) {
+      throw mapRequestError(error, "fetch");
+    }
+
+    let body: string;
+    try {
+      const textPromise = Promise.resolve(response.text());
+      textPromise.catch(() => {});
+      body = await Promise.race([textPromise, abortPromise]);
+    } catch (error) {
+      throw mapRequestError(error, "read");
+    }
+
+    return {
+      status: response.status,
+      statusText: response.statusText,
+      body,
+    };
+  } finally {
+    clearTimeout(timer);
+    if (callerSignal && onCallerAbort) {
+      callerSignal.removeEventListener("abort", onCallerAbort);
+    }
+  }
 }
 
 function errorMessageFromBody(body: string, fallback: string): string {
@@ -457,6 +650,7 @@ export async function discoverAnchorQuoteServer(
   anchorDomain: string,
   options: AnchorQuoteRequestOptions = {}
 ): Promise<string> {
+  resolveTimeoutMs(options.timeoutMs);
   const fetchImpl = options.fetch ?? globalThis.fetch;
   if (typeof fetchImpl !== "function") {
     throw new Error(
@@ -543,6 +737,7 @@ export async function getAnchorExchangeQuote(
   const sellAsset = fromAsset.trim();
   const buyAsset = toAsset.trim();
   const sellAmount = normalizeAmount(amount);
+  resolveTimeoutMs(options.timeoutMs);
 
   const fetchImpl = options.fetch ?? globalThis.fetch;
   if (typeof fetchImpl !== "function") {
