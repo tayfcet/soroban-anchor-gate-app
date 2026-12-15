@@ -27,6 +27,48 @@ import type { EscrowEvent, WatchEscrowOptions } from "./events";
 import { validateNetworkConfig, validateRpcUrl } from "./config";
 import type { NetworkName } from "./config";
 
+const U64_MAX = (1n << 64n) - 1n;
+const BPS_DIVISOR = 10_000;
+
+/**
+ * Validates and encodes a `u64` identifier (such as `escrowId`).
+ *
+ * @param id - Candidate non-negative 64-bit unsigned integer.
+ * @param field - Field name used in error messages.
+ * @returns Encoded Soroban `u64` `ScVal`.
+ * @throws {Error} If `id` is not a `bigint`, is negative, or exceeds `u64`.
+ */
+function toU64IdScVal(id: bigint, field: string = "escrowId"): xdr.ScVal {
+  if (typeof id !== "bigint") {
+    throw new Error(`${field} must be a bigint`);
+  }
+  if (id < 0n) {
+    throw new Error(`${field} cannot be negative`);
+  }
+  if (id > U64_MAX) {
+    throw new Error(`${field} is out of range for u64`);
+  }
+  return nativeToScVal(id, { type: "u64" });
+}
+
+/**
+ * Validates that a value is a canonical Stellar `G...` or `C...` StrKey
+ * without surrounding whitespace.
+ *
+ * @param address - Candidate Stellar address.
+ * @param field - Field name used in error messages.
+ * @throws {Error} If the address is not a valid Stellar StrKey.
+ */
+function assertAddress(address: unknown, field: string): asserts address is string {
+  if (
+    typeof address !== "string" ||
+    address.trim() !== address ||
+    !isValidAddress(address)
+  ) {
+    throw new Error(`Invalid ${field} address: ${String(address)}`);
+  }
+}
+
 /**
  * Connection and network settings required by {@link EscrowGateClient}.
  *
@@ -147,6 +189,30 @@ export interface SetTokenWhitelistParams {
   token: string;
   /** Whether the token should be allowed for escrow creation. */
   whitelisted: boolean;
+}
+
+/**
+ * Arguments for proposing a mutual dispute settlement split on behalf of the
+ * payer or beneficiary through `propose_settlement_by`.
+ */
+export interface ProposeSettlementByParams {
+  /** Identifier of the funded escrow (`u64`). */
+  escrowId: bigint;
+  /** Stellar account proposing the split (must be payer or beneficiary). */
+  caller: string;
+  /** Payer share in basis points (`0..=10_000`), with remainder to beneficiary. */
+  payerBps: number;
+}
+
+/**
+ * Arguments for accepting a pending mutual dispute settlement proposal as the
+ * counterparty through `accept_settlement_by`.
+ */
+export interface AcceptSettlementByParams {
+  /** Identifier of the funded escrow with a pending settlement proposal (`u64`). */
+  escrowId: bigint;
+  /** Stellar account accepting the proposal (counterparty to the proposer). */
+  caller: string;
 }
 
 /**
@@ -594,6 +660,91 @@ export class EscrowGateClient {
   }
 
   /**
+   * Builds arguments for the contract's `propose_settlement_by` method.
+   *
+   * Validates `escrowId` within `u64`, `caller` as a Stellar address, and
+   * `payerBps` as an integer in `0..=10_000`.
+   *
+   * @param params - Escrow identifier, proposing party address, and payer
+   *   share in basis points.
+   * @returns ScVal arguments in contract call order: `[escrow_id, caller, payer_bps]`.
+   * @throws {Error} If `escrowId` is invalid, `caller` is malformed, or
+   *   `payerBps` is not an integer between `0` and `10_000` inclusive.
+   */
+  public buildProposeSettlementByTx(
+    params: ProposeSettlementByParams
+  ): xdr.ScVal[] {
+    if (!params || typeof params !== "object") {
+      throw new TypeError("ProposeSettlementByParams is required");
+    }
+    const escrowIdScVal = toU64IdScVal(params.escrowId, "escrowId");
+    assertAddress(params.caller, "caller");
+    if (
+      typeof params.payerBps !== "number" ||
+      !Number.isInteger(params.payerBps) ||
+      params.payerBps < 0 ||
+      params.payerBps > BPS_DIVISOR
+    ) {
+      throw new Error(
+        `payerBps must be an integer between 0 and ${BPS_DIVISOR} (inclusive)`
+      );
+    }
+    return [
+      escrowIdScVal,
+      new Address(params.caller).toScVal(),
+      nativeToScVal(params.payerBps, { type: "u32" }),
+    ];
+  }
+
+  /**
+   * Builds a Soroban contract invocation operation for `propose_settlement_by`.
+   *
+   * @param params - Escrow identifier, proposing party address, and payer
+   *   basis points.
+   * @returns An operation ready to be added to a `TransactionBuilder`.
+   * @throws {Error} If any parameter fails validation.
+   */
+  public proposeSettlementBy(params: ProposeSettlementByParams): xdr.Operation {
+    return this.buildOperation(
+      "propose_settlement_by",
+      this.buildProposeSettlementByTx(params)
+    );
+  }
+
+  /**
+   * Builds arguments for the contract's `accept_settlement_by` method.
+   *
+   * @param params - Escrow identifier and counterparty caller address.
+   * @returns ScVal arguments in contract call order: `[escrow_id, caller]`.
+   * @throws {Error} If `escrowId` is invalid or `caller` is not a valid Stellar
+   *   address.
+   */
+  public buildAcceptSettlementByTx(
+    params: AcceptSettlementByParams
+  ): xdr.ScVal[] {
+    if (!params || typeof params !== "object") {
+      throw new TypeError("AcceptSettlementByParams is required");
+    }
+    const escrowIdScVal = toU64IdScVal(params.escrowId, "escrowId");
+    assertAddress(params.caller, "caller");
+    return [escrowIdScVal, new Address(params.caller).toScVal()];
+  }
+
+  /**
+   * Builds a Soroban contract invocation operation for `accept_settlement_by`.
+   *
+   * @param params - Escrow identifier and counterparty caller address.
+   * @returns An operation ready to be added to a `TransactionBuilder`.
+   * @throws {Error} If any parameter fails validation.
+   */
+  public acceptSettlementBy(params: AcceptSettlementByParams): xdr.Operation {
+    return this.buildOperation(
+      "accept_settlement_by",
+      this.buildAcceptSettlementByTx(params)
+    );
+  }
+
+  /**
    * Creates a Soroban contract invocation operation for a supported method.
    *
    * @param method - Contract method name to invoke.
@@ -607,6 +758,8 @@ export class EscrowGateClient {
       | "release_to_anchor"
       | "refund"
       | "resolve_dispute"
+      | "propose_settlement_by"
+      | "accept_settlement_by"
       | "set_token_whitelist"
       | "is_token_whitelisted"
       | "get_escrow"

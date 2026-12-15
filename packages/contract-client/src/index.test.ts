@@ -1068,3 +1068,139 @@ describe("Soroban struct encoding (Escrow, FeeConfig, DisputeRecord)", () => {
     );
   });
 });
+
+describe("Mutual Dispute Settlement (#301)", () => {
+  const validContractId =
+    "CBIHLECKLMXYK6FPHSGGVYF6AHNFRHR3T5EIFIS3PFQDFKDQWNR25PHT";
+  const validConfig = {
+    contractId: validContractId,
+    rpcUrl: "https://soroban-testnet.stellar.org",
+    networkPassphrase: "Test SDF Network ; September 2015",
+  };
+  const caller = Keypair.random().publicKey();
+  const counterparty = Keypair.random().publicKey();
+
+  test("proposeSettlementBy encodes valid payerBps bounds (0, 5000, 10000) and operation", () => {
+    const client = new EscrowGateClient(validConfig);
+
+    for (const payerBps of [0, 5_000, 10_000]) {
+      const args = client.buildProposeSettlementByTx({
+        escrowId: 15n,
+        caller,
+        payerBps,
+      });
+      assert.strictEqual(args.length, 3);
+      assert.strictEqual(scValToNative(args[0]), 15n);
+      assert.strictEqual(scValToNative(args[1]), caller);
+      assert.strictEqual(scValToNative(args[2]), payerBps);
+
+      const op = client.proposeSettlementBy({
+        escrowId: 15n,
+        caller,
+        payerBps,
+      });
+      assert.strictEqual(op.body.type, "invokeHostFunction");
+      if (op.body.type !== "invokeHostFunction") throw new Error("unexpected");
+      const hf = op.body.invokeHostFunctionOp.hostFunction;
+      if (hf.type !== "hostFunctionTypeInvokeContract") {
+        throw new Error("unexpected");
+      }
+      assert.strictEqual(
+        hf.invokeContract.functionName.toString(),
+        "propose_settlement_by"
+      );
+      assert.strictEqual(hf.invokeContract.args.length, 3);
+      assert.strictEqual(scValToNative(hf.invokeContract.args[2]), payerBps);
+    }
+  });
+
+  test("acceptSettlementBy encodes args and operation", () => {
+    const client = new EscrowGateClient(validConfig);
+    const args = client.buildAcceptSettlementByTx({
+      escrowId: 15n,
+      caller: counterparty,
+    });
+    assert.strictEqual(args.length, 2);
+    assert.strictEqual(scValToNative(args[0]), 15n);
+    assert.strictEqual(scValToNative(args[1]), counterparty);
+
+    const op = client.acceptSettlementBy({
+      escrowId: 15n,
+      caller: counterparty,
+    });
+    assert.strictEqual(op.body.type, "invokeHostFunction");
+    if (op.body.type !== "invokeHostFunction") throw new Error("unexpected");
+    const hf = op.body.invokeHostFunctionOp.hostFunction;
+    if (hf.type !== "hostFunctionTypeInvokeContract") {
+      throw new Error("unexpected");
+    }
+    assert.strictEqual(
+      hf.invokeContract.functionName.toString(),
+      "accept_settlement_by"
+    );
+    assert.strictEqual(hf.invokeContract.args.length, 2);
+    assert.strictEqual(scValToNative(hf.invokeContract.args[0]), 15n);
+    assert.strictEqual(scValToNative(hf.invokeContract.args[1]), counterparty);
+  });
+
+  test("rejects invalid payerBps, callers, and escrowId", () => {
+    const client = new EscrowGateClient(validConfig);
+
+    for (const badBps of [-1, 10_001, 12.5, Number.NaN, Number.POSITIVE_INFINITY]) {
+      assert.throws(
+        () =>
+          client.proposeSettlementBy({
+            escrowId: 1n,
+            caller,
+            payerBps: badBps,
+          }),
+        /payerBps must be an integer between 0 and 10000/
+      );
+    }
+
+    assert.throws(
+      () =>
+        client.proposeSettlementBy({
+          escrowId: 1n,
+          caller: "INVALID_CALLER",
+          payerBps: 5000,
+        }),
+      /Invalid caller address/
+    );
+    assert.throws(
+      () =>
+        client.proposeSettlementBy({
+          escrowId: -1n,
+          caller,
+          payerBps: 5000,
+        }),
+      /escrowId cannot be negative/
+    );
+    assert.throws(
+      () =>
+        client.proposeSettlementBy({
+          escrowId: 1n << 64n,
+          caller,
+          payerBps: 5000,
+        }),
+      /out of range for u64/
+    );
+
+    assert.throws(
+      () =>
+        client.acceptSettlementBy({
+          escrowId: 1n,
+          caller: ` ${counterparty}`,
+        }),
+      /Invalid caller address/
+    );
+    assert.throws(
+      () =>
+        client.acceptSettlementBy({
+          escrowId: -1n,
+          caller: counterparty,
+        }),
+      /escrowId cannot be negative/
+    );
+  });
+});
