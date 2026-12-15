@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 
 /**
  * Live token / XLM balance watcher used by the escrow forms.
@@ -194,14 +194,22 @@ export function isAccountFunded(snapshot: TokenBalanceSnapshot): boolean {
   return snapshot.xlmBalance >= snapshot.minimumXlmReserve;
 }
 
+/** Returns true when a rejected fetch promise represents an intentional abort. */
+export function isAbortError(err: unknown): boolean {
+  if (err instanceof Error && err.name === "AbortError") return true;
+  return typeof DOMException !== "undefined" && err instanceof DOMException && err.name === "AbortError";
+}
+
 /** Fetches the raw Horizon account record (balances + reserve inputs). */
 export async function fetchAccountBalances(
   horizonUrl: string,
-  account: string
+  account: string,
+  options?: { signal?: AbortSignal }
 ): Promise<HorizonAccountResponse> {
   const base = horizonUrl.replace(/\/+$/, "");
   const response = await fetch(`${base}/accounts/${encodeURIComponent(account)}`, {
     headers: { Accept: "application/json" },
+    signal: options?.signal,
   });
 
   if (!response.ok) {
@@ -263,6 +271,8 @@ export function useTokenBalance(
     error: string | null;
   } | null>(null);
   const [nonce, setNonce] = useState(0);
+  const requestGenRef = useRef(0);
+  const controllerRef = useRef<AbortController | null>(null);
 
   const refresh = useCallback(() => setNonce((value) => value + 1), []);
 
@@ -285,14 +295,19 @@ export function useTokenBalance(
   ]);
 
   useEffect(() => {
+    controllerRef.current?.abort();
+    controllerRef.current = null;
+    const generation = ++requestGenRef.current;
+
     if (!account) return;
 
-    let cancelled = false;
+    const controller = new AbortController();
+    controllerRef.current = controller;
     const key = requestKey;
 
-    fetchAccountBalances(horizonUrl, account)
+    fetchAccountBalances(horizonUrl, account, { signal: controller.signal })
       .then((payload) => {
-        if (cancelled) return;
+        if (controller.signal.aborted || generation !== requestGenRef.current) return;
         setResult({
           key,
           snapshot: parseHorizonAccount(payload, { code: assetCode, issuer: assetIssuer }),
@@ -300,7 +315,13 @@ export function useTokenBalance(
         });
       })
       .catch((err: unknown) => {
-        if (cancelled) return;
+        if (
+          controller.signal.aborted ||
+          generation !== requestGenRef.current ||
+          isAbortError(err)
+        ) {
+          return;
+        }
         setResult({
           key,
           snapshot: null,
@@ -309,7 +330,11 @@ export function useTokenBalance(
       });
 
     return () => {
-      cancelled = true;
+      controller.abort();
+      if (controllerRef.current === controller) {
+        controllerRef.current = null;
+      }
+      requestGenRef.current += 1;
     };
   }, [account, horizonUrl, assetCode, assetIssuer, requestKey]);
 

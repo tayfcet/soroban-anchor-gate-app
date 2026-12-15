@@ -1,15 +1,22 @@
 import assert from "node:assert";
 import { afterEach, describe, test } from "node:test";
+import * as React from "react";
+import { createRoot, type Root } from "react-dom/client";
+import { JSDOM } from "jsdom";
 import {
   BASE_RESERVE_STROOPS,
   evaluateBalance,
   fetchAccountBalances,
   formatBaseUnits,
+  isAbortError,
   isAccountFunded,
   minimumXlmReserve,
   parseAmountToBaseUnits,
   parseHorizonAccount,
+  useTokenBalance,
   type HorizonAccountResponse,
+  type UseTokenBalanceOptions,
+  type UseTokenBalanceResult,
 } from "../hooks/useTokenBalance";
 
 const USDC_ISSUER = "GA5ZSEJYB37JRC5AVCIA5MOP4RHTM335X2KGX3IHOJAPP5RE34K4KZVN";
@@ -208,5 +215,222 @@ describe("fetchAccountBalances", () => {
       () => fetchAccountBalances("https://horizon-testnet.stellar.org", "GABCDEF"),
       /malformed account record/
     );
+  });
+
+  test("forwards AbortSignal to fetch and detects AbortError", async () => {
+    let receivedSignal: AbortSignal | undefined;
+    const controller = new AbortController();
+
+    globalThis.fetch = ((_input: string | URL | Request, init?: RequestInit) => {
+      receivedSignal = init?.signal ?? undefined;
+      return new Promise<Response>((_resolve, reject) => {
+        init?.signal?.addEventListener("abort", () => {
+          reject(new DOMException("Aborted", "AbortError"));
+        });
+      });
+    }) as typeof fetch;
+
+    const pending = fetchAccountBalances("https://horizon-testnet.stellar.org", "GABCDEF", {
+      signal: controller.signal,
+    });
+    assert.strictEqual(receivedSignal, controller.signal);
+    assert.strictEqual(receivedSignal.aborted, false);
+
+    controller.abort();
+    assert.strictEqual(receivedSignal.aborted, true);
+    await assert.rejects(() => pending, (err: unknown) => isAbortError(err));
+  });
+});
+
+interface DeferredResponse {
+  url: string;
+  signal: AbortSignal | undefined;
+  resolve: (res: Response) => void;
+  reject: (err: unknown) => void;
+}
+
+async function withReactDom(
+  fn: (render: (element: React.ReactElement) => Promise<void>, unmount: () => Promise<void>) => Promise<void>
+): Promise<void> {
+  const dom = new JSDOM("<!DOCTYPE html><html><body><div id='root'></div></body></html>");
+  const { window } = dom;
+  const prevWindow = globalThis.window;
+  const prevDocument = globalThis.document;
+  const prevHTMLElement = globalThis.HTMLElement;
+  const prevElement = globalThis.Element;
+  const prevNode = globalThis.Node;
+  const prevActEnv = (globalThis as Record<string, unknown>).IS_REACT_ACT_ENVIRONMENT;
+
+  Object.assign(globalThis, {
+    window,
+    document: window.document,
+    HTMLElement: window.HTMLElement,
+    Element: window.Element,
+    Node: window.Node,
+    IS_REACT_ACT_ENVIRONMENT: true,
+  });
+
+  const container = window.document.getElementById("root")!;
+  let root: Root | null = createRoot(container);
+
+  const render = async (element: React.ReactElement) => {
+    await React.act(async () => {
+      root?.render(element);
+    });
+  };
+
+  const unmount = async () => {
+    if (!root) return;
+    const current = root;
+    root = null;
+    await React.act(async () => {
+      current.unmount();
+    });
+  };
+
+  try {
+    await fn(render, unmount);
+  } finally {
+    await unmount();
+    Object.assign(globalThis, {
+      window: prevWindow,
+      document: prevDocument,
+      HTMLElement: prevHTMLElement,
+      Element: prevElement,
+      Node: prevNode,
+      IS_REACT_ACT_ENVIRONMENT: prevActEnv,
+    });
+    dom.window.close();
+  }
+}
+
+describe("useTokenBalance race-condition guard", () => {
+  test("ignores stale responses and aborts earlier fetch when account switches rapidly", async () => {
+    const requests: DeferredResponse[] = [];
+    globalThis.fetch = ((input: string | URL | Request, init?: RequestInit) => {
+      return new Promise<Response>((resolve, reject) => {
+        requests.push({
+          url: String(input),
+          signal: init?.signal ?? undefined,
+          resolve,
+          reject,
+        });
+      });
+    }) as typeof fetch;
+
+    let latest: UseTokenBalanceResult | null = null;
+    function Harness(props: UseTokenBalanceOptions) {
+      latest = useTokenBalance(props);
+      return null;
+    }
+
+    await withReactDom(async (render) => {
+      await render(React.createElement(Harness, { account: "GACCOUNT_A", tokenSymbol: "XLM" }));
+      assert.strictEqual(requests.length, 1);
+      assert.match(requests[0].url, /GACCOUNT_A$/);
+      assert.strictEqual(requests[0].signal?.aborted, false);
+      assert.strictEqual(latest?.loading, true);
+
+      // Switch rapidly to Account B before Account A resolves
+      await render(React.createElement(Harness, { account: "GACCOUNT_B", tokenSymbol: "XLM" }));
+      assert.strictEqual(requests.length, 2);
+      assert.strictEqual(requests[0].signal?.aborted, true, "previous request must be aborted");
+      assert.strictEqual(requests[1].signal?.aborted, false);
+
+      // Account B resolves first with 99 XLM
+      await React.act(async () => {
+        requests[1].resolve(
+          new Response(
+            JSON.stringify({
+              subentry_count: 0,
+              balances: [{ asset_type: "native", balance: "99.0000000" }],
+            }),
+            { status: 200 }
+          )
+        );
+      });
+      assert.strictEqual(latest?.snapshot?.xlmBalance, 990_000_000n);
+      assert.strictEqual(latest?.error, null);
+      assert.strictEqual(latest?.loading, false);
+
+      // Stale Account A response resolves late (simulating fetch ignoring AbortSignal) -> must NOT overwrite B
+      await React.act(async () => {
+        requests[0].resolve(
+          new Response(
+            JSON.stringify({
+              subentry_count: 0,
+              balances: [{ asset_type: "native", balance: "5.0000000" }],
+            }),
+            { status: 200 }
+          )
+        );
+      });
+      assert.strictEqual(latest?.snapshot?.xlmBalance, 990_000_000n);
+      assert.strictEqual(latest?.error, null);
+    });
+  });
+
+  test("ignores late rejections from superseded token requests and clears on disconnect", async () => {
+    const requests: DeferredResponse[] = [];
+    globalThis.fetch = ((input: string | URL | Request, init?: RequestInit) => {
+      return new Promise<Response>((resolve, reject) => {
+        requests.push({
+          url: String(input),
+          signal: init?.signal ?? undefined,
+          resolve,
+          reject,
+        });
+      });
+    }) as typeof fetch;
+
+    let latest: UseTokenBalanceResult | null = null;
+    function Harness(props: UseTokenBalanceOptions) {
+      latest = useTokenBalance(props);
+      return null;
+    }
+
+    await withReactDom(async (render, unmount) => {
+      await render(
+        React.createElement(Harness, {
+          account: "GACCOUNT_A",
+          asset: { code: "XLM" },
+          tokenSymbol: "XLM",
+        })
+      );
+      await render(
+        React.createElement(Harness, {
+          account: "GACCOUNT_A",
+          asset: { code: "USDC", issuer: USDC_ISSUER },
+          tokenSymbol: "USDC",
+        })
+      );
+      assert.strictEqual(requests.length, 2);
+      assert.strictEqual(requests[0].signal?.aborted, true);
+
+      // Resolve USDC request
+      await React.act(async () => {
+        requests[1].resolve(new Response(JSON.stringify(ACCOUNT), { status: 200 }));
+      });
+      assert.strictEqual(latest?.snapshot?.tokenBalance, 2_500_000_000n);
+
+      // Late error on superseded XLM request must be ignored
+      await React.act(async () => {
+        requests[0].reject(new Error("Stale network failure"));
+      });
+      assert.strictEqual(latest?.snapshot?.tokenBalance, 2_500_000_000n);
+      assert.strictEqual(latest?.error, null);
+
+      // Disconnect wallet -> abort any future refresh and show no-wallet state
+      await render(React.createElement(Harness, { account: null, tokenSymbol: "USDC" }));
+      assert.strictEqual(latest?.snapshot, null);
+      assert.strictEqual(latest?.check.reason, "no-wallet");
+
+      // Start one more fetch and unmount before it settles -> signal aborted cleanly
+      await render(React.createElement(Harness, { account: "GACCOUNT_C", tokenSymbol: "XLM" }));
+      assert.strictEqual(requests.length, 3);
+      assert.strictEqual(requests[2].signal?.aborted, false);
+      await unmount();
+      assert.strictEqual(requests[2].signal?.aborted, true);
+    });
   });
 });
