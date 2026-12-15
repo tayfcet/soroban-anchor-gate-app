@@ -2,6 +2,8 @@
 
 This document details the function, argument, type, event, and state parity between the authoritative Soroban contract natively maintained in [`contracts/`](../contracts/) and this application repository's layers (`apps/web`, `packages/contract-client`, `services/relay`).
 
+For the full catalogue of all 38 contract error codes (`EscrowError` `#1`–`#38`), trigger conditions, TypeScript SDK mappings, and remediation steps, see [contract-errors.md](./contract-errors.md).
+
 ---
 
 ## 1. Public Contract Functions & Signatures
