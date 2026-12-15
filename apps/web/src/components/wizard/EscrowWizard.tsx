@@ -1,13 +1,16 @@
 "use client";
 
-import React, { useEffect, useReducer, useState } from "react";
+import React, { useEffect, useReducer, useRef, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import {
   LAST_STEP,
   WIZARD_STEPS,
   WizardState,
+  clearWizardDraft,
   initialWizardState,
+  loadWizardDraft,
+  saveWizardDraft,
   validateStep,
   wizardReducer,
 } from "@/lib/wizard";
@@ -42,6 +45,51 @@ export function EscrowWizard(props: EscrowWizardProps) {
   const [state, dispatch] = useReducer(wizardReducer, tokens[0]?.address ?? "", initialWizardState);
   const [touched, setTouched] = useState(false);
   const [preview, setPreview] = useState<string | null>(null);
+  const draftHydratedRef = useRef(false);
+  const routingInputRef = useRef<HTMLInputElement | null>(null);
+
+  // Restore only safe non-PII draft fields after mount without clobbering existing storage on first render.
+  useEffect(() => {
+    let cancelled = false;
+    const draft = loadWizardDraft();
+    Promise.resolve().then(() => {
+      if (cancelled) return;
+      if (draft) {
+        dispatch({ type: "hydrateDraft", draft });
+      }
+      draftHydratedRef.current = true;
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  // Persist safe non-sensitive draft fields across accidental page refresh.
+  useEffect(() => {
+    if (!draftHydratedRef.current) return;
+    saveWizardDraft({
+      token: state.token,
+      amount: state.amount,
+      beneficiary: state.beneficiary,
+      lockDurationDays: state.lockDurationDays,
+    });
+  }, [state.token, state.amount, state.beneficiary, state.lockDurationDays]);
+
+  // Explicitly wipe sensitive banking input values when leaving step 2 or unmounting.
+  useEffect(() => {
+    const inputEl = routingInputRef.current;
+    return () => {
+      if (inputEl) {
+        inputEl.value = "";
+      }
+    };
+  }, [state.step]);
+
+  useEffect(() => {
+    return () => {
+      dispatch({ type: "clearSensitive" });
+    };
+  }, []);
 
   // Real-time balance check whenever the wallet or token changes.
   useEffect(() => {
@@ -65,6 +113,15 @@ export function EscrowWizard(props: EscrowWizardProps) {
       setTouched(false);
       dispatch({ type: "next" });
     }
+  };
+
+  const handleSubmit = async () => {
+    await onSubmit(state);
+    clearWizardDraft();
+    if (routingInputRef.current) {
+      routingInputRef.current.value = "";
+    }
+    dispatch({ type: "clearSensitive" });
   };
 
   const runPreview = async () => {
@@ -137,7 +194,16 @@ export function EscrowWizard(props: EscrowWizardProps) {
           </div>
           <div className="space-y-2">
             <label className={labelCls} htmlFor="wiz-bank">Recipient bank IBAN / routing details</label>
-            <Input id="wiz-bank" placeholder="IBAN: DE89370400440532013000" value={state.routingInfo} onChange={set("routingInfo")} aria-describedby="wiz-bank-hint" aria-invalid={Boolean(error)} />
+            <Input
+              id="wiz-bank"
+              ref={routingInputRef}
+              autoComplete="off"
+              placeholder="IBAN: DE89370400440532013000"
+              value={state.routingInfo}
+              onChange={set("routingInfo")}
+              aria-describedby="wiz-bank-hint"
+              aria-invalid={Boolean(error)}
+            />
             <p id="wiz-bank-hint" className="text-xs text-muted-foreground">
               Only a SHA-256 <code className="font-mono">profile_hash</code> is stored onchain; raw details never leave your browser.
             </p>
@@ -194,7 +260,7 @@ export function EscrowWizard(props: EscrowWizardProps) {
         ) : (
           <Button
             type="button"
-            onClick={() => onSubmit(state)}
+            onClick={handleSubmit}
             disabled={busy || !walletAddress || !balanceOk}
           >
             {walletAddress ? "Sign with Freighter" : "Connect wallet to sign"}
