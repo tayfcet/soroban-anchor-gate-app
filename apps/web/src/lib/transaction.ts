@@ -292,3 +292,37 @@ export async function pollTransactionConfirmation(
     }s. Please check Stellar Expert for ledger finality.`
   );
 }
+
+export function extractSignedTxXdr(signed: unknown): string {
+  if (typeof signed === "string" && signed.trim() !== "") {
+    return signed.trim();
+  }
+  if (signed && typeof signed === "object") {
+    const obj = signed as { signedTxXdr?: unknown; error?: unknown };
+    if (obj.error) {
+      const errMsg =
+        obj.error instanceof Error
+          ? obj.error.message
+          : typeof obj.error === "object" && obj.error !== null && "message" in obj.error
+            ? String((obj.error as { message?: unknown }).message)
+            : String(obj.error);
+      throw new Error(`Wallet rejected transaction signing: ${errMsg}`);
+    }
+    if (typeof obj.signedTxXdr === "string" && obj.signedTxXdr.trim() !== "") {
+      return obj.signedTxXdr.trim();
+    }
+  }
+  throw new Error("Freighter did not return a signed transaction");
+}
+
+export function buildStellarExpertTxUrl(
+  txHash: string,
+  networkPassphrase: string
+): string {
+  const network = /Public Global Stellar Network/i.test(networkPassphrase)
+    ? "public"
+    : /Futurenet/i.test(networkPassphrase)
+      ? "futurenet"
+      : "testnet";
+  return `https://stellar.expert/explorer/${network}/tx/${encodeURIComponent(txHash)}`;
+}
