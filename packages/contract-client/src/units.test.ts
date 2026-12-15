@@ -3,6 +3,8 @@ import { test, describe } from "node:test";
 import {
   DEFAULT_TOKEN_DECIMALS,
   MAX_TOKEN_DECIMALS,
+  SOROBAN_I128_MAX,
+  SOROBAN_I128_MIN,
   fromStroops,
   toStroops,
 } from "./units";
@@ -10,6 +12,7 @@ import {
 describe("toStroops", () => {
   test("uses seven decimal places by default", () => {
     assert.strictEqual(DEFAULT_TOKEN_DECIMALS, 7);
+    assert.strictEqual(MAX_TOKEN_DECIMALS, 18);
     assert.strictEqual(toStroops("10.50"), 105_000_000n);
     assert.strictEqual(toStroops(10.5), 105_000_000n);
     assert.strictEqual(toStroops("1"), 10_000_000n);
@@ -19,28 +22,35 @@ describe("toStroops", () => {
     assert.strictEqual(toStroops("1.23000000"), 12_300_000n);
   });
 
-  test("supports custom decimal places", () => {
+  test("supports custom decimal places up to 18 decimals", () => {
     assert.strictEqual(toStroops("10.50", 2), 1_050n);
     assert.strictEqual(toStroops("10", 0), 10n);
     assert.strictEqual(toStroops("10.0", 0), 10n);
     assert.throws(() => toStroops("10.5", 0), /sub-stroop/);
-    assert.strictEqual(toStroops("1.234567890123456789", 18), 1_234_567_890_123_456_789n);
-    assert.strictEqual(toStroops("1", MAX_TOKEN_DECIMALS), 10n ** 255n);
+    assert.strictEqual(
+      toStroops("1.234567890123456789", 18),
+      1_234_567_890_123_456_789n
+    );
+    assert.strictEqual(toStroops("0.000000000000000001", 18), 1n);
+    assert.strictEqual(
+      toStroops("1.00000000000000000000", 18),
+      1_000_000_000_000_000_000n
+    );
+    assert.strictEqual(toStroops("1", MAX_TOKEN_DECIMALS), 10n ** 18n);
+    assert.throws(() => toStroops("0.0000000000000000001", 18), /sub-stroop/);
   });
 
-  test("parses scientific notation emitted by JavaScript numbers", () => {
+  test("handles small finite JavaScript numbers while rejecting scientific notation strings", () => {
     assert.strictEqual(toStroops(1e-7), 1n);
-    assert.strictEqual(toStroops("1e-7"), 1n);
-    assert.strictEqual(toStroops("1.5e-6"), 15n);
-    assert.strictEqual(toStroops("1.23e2"), 1_230_000_000n);
-    assert.strictEqual(toStroops("123e-6"), 1_230n);
+    for (const sci of ["1e-7", "1.5e-6", "1.23e2", "123e-6", "1E18", "1e10001"]) {
+      assert.throws(() => toStroops(sci), /Invalid token amount.*scientific notation/i);
+    }
   });
 
   test("rejects sub-stroop precision and malformed amounts", () => {
     assert.throws(() => toStroops("0.00000001"), /sub-stroop/);
     assert.throws(() => toStroops("1.23456789"), /sub-stroop/);
     assert.throws(() => toStroops(0.00000001), /sub-stroop/);
-    assert.throws(() => toStroops("1.5e-7"), /sub-stroop/);
 
     for (const invalid of ["", " ", "abc", "1.2.3", ".", "1e", "1e+", "0x10", "1,000", "--1"]) {
       assert.throws(() => toStroops(invalid), /Invalid token amount/);
@@ -55,23 +65,44 @@ describe("toStroops", () => {
     assert.throws(() => toStroops(Number.POSITIVE_INFINITY), /finite/);
     assert.throws(() => toStroops(Number.NEGATIVE_INFINITY), /finite/);
     assert.throws(() => toStroops(Number.MAX_SAFE_INTEGER + 1), /Unsafe integer/);
-    assert.throws(() => toStroops("1e10001"), /exponent/);
+    assert.throws(() => toStroops(1e21), /Unsafe integer/);
   });
 
   test("rejects invalid decimal settings", () => {
-    assert.throws(() => toStroops("1", -1), /decimals/);
-    assert.throws(() => toStroops("1", 1.5), /decimals/);
-    assert.throws(() => toStroops("1", MAX_TOKEN_DECIMALS + 1), /decimals/);
+    for (const badDecimals of [-1, 1.5, 19, MAX_TOKEN_DECIMALS + 1, Number.NaN, Number.POSITIVE_INFINITY]) {
+      assert.throws(() => toStroops("1", badDecimals), /decimals/);
+    }
   });
 
-  test("converts extreme values without precision loss", () => {
-    const maxI128 = 170_141_183_460_469_231_731_687_303_715_884_105_727n;
-    assert.strictEqual(toStroops(maxI128.toString()), maxI128 * 10_000_000n);
+  test("enforces exact Soroban i128 boundary and rejects overflow without precision loss", () => {
+    assert.strictEqual(SOROBAN_I128_MAX, (1n << 127n) - 1n);
+    assert.strictEqual(SOROBAN_I128_MIN, -(1n << 127n));
 
-    const mixed = "123456789012345678901234567890.1234567";
+    assert.strictEqual(toStroops(SOROBAN_I128_MAX.toString(), 0), SOROBAN_I128_MAX);
+    assert.throws(() => toStroops((SOROBAN_I128_MAX + 1n).toString(), 0), /i128/i);
+    assert.throws(() => toStroops(SOROBAN_I128_MAX.toString(), 7), /i128/i);
+
     assert.strictEqual(
-      toStroops(mixed),
-      1_234_567_890_123_456_789_012_345_678_901_234_567n
+      toStroops("17014118346046923173168730371588.4105727", 7),
+      SOROBAN_I128_MAX
+    );
+    assert.throws(
+      () => toStroops("17014118346046923173168730371588.4105728", 7),
+      /i128/i
+    );
+
+    assert.strictEqual(
+      toStroops("170141183460469231731.687303715884105727", 18),
+      SOROBAN_I128_MAX
+    );
+    assert.throws(
+      () => toStroops("170141183460469231731.687303715884105728", 18),
+      /i128/i
+    );
+
+    assert.strictEqual(
+      toStroops("9999999999999999999999999999999.1234567", 7),
+      9_999_999_999_999_999_999_999_999_999_999_123_456_7n
     );
     assert.strictEqual(toStroops("000000000000000000000000000000001"), 10_000_000n);
   });
@@ -88,14 +119,18 @@ describe("fromStroops", () => {
     assert.strictEqual(fromStroops(10_000_001n), "1.0000001");
   });
 
-  test("supports custom decimal places", () => {
+  test("supports custom decimal places up to 18 decimals", () => {
     assert.strictEqual(fromStroops(1_050n, 2), "10.5");
     assert.strictEqual(fromStroops(42n, 0), "42");
     assert.strictEqual(fromStroops(1n, 18), "0.000000000000000001");
-    assert.strictEqual(fromStroops(10n ** 255n, MAX_TOKEN_DECIMALS), "1");
+    assert.strictEqual(
+      fromStroops(1_234_567_890_123_456_789n, 18),
+      "1.234567890123456789"
+    );
+    assert.strictEqual(fromStroops(10n ** 18n, MAX_TOKEN_DECIMALS), "1");
   });
 
-  test("round-trips extreme values exactly", () => {
+  test("round-trips i128 boundary values exactly", () => {
     const vectors = [
       0n,
       1n,
@@ -103,19 +138,22 @@ describe("fromStroops", () => {
       10n,
       99_999_999n,
       100_000_001n,
-      170_141_183_460_469_231_731_687_303_715_884_105_727n,
-      10n ** 200n + 123_456_789n,
+      SOROBAN_I128_MAX,
     ];
     for (const value of vectors) {
       assert.strictEqual(toStroops(fromStroops(value)), value);
+      assert.strictEqual(toStroops(fromStroops(value, 18), 18), value);
     }
   });
 
-  test("rejects negative or non-bigint values and invalid decimals", () => {
+  test("rejects negative, i128-overflowing, or non-bigint values and invalid decimals", () => {
     assert.throws(() => fromStroops(-1n), /negative/);
+    assert.throws(() => fromStroops(SOROBAN_I128_MIN), /negative/);
+    assert.throws(() => fromStroops(SOROBAN_I128_MIN - 1n), /negative/);
+    assert.throws(() => fromStroops(SOROBAN_I128_MAX + 1n), /i128/i);
     assert.throws(() => fromStroops(1 as never), /bigint/);
-    assert.throws(() => fromStroops(1n, -1), /decimals/);
-    assert.throws(() => fromStroops(1n, 1.5), /decimals/);
-    assert.throws(() => fromStroops(1n, MAX_TOKEN_DECIMALS + 1), /decimals/);
+    for (const badDecimals of [-1, 1.5, 19, MAX_TOKEN_DECIMALS + 1, Number.NaN]) {
+      assert.throws(() => fromStroops(1n, badDecimals), /decimals/);
+    }
   });
 });
