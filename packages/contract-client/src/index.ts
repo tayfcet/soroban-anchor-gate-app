@@ -91,39 +91,6 @@ export enum EscrowContractState {
 }
 
 /**
- * Numeric error codes emitted by the escrow contract.
- *
- * The values match the contract's `Error` enum and can be compared against
- * diagnostic events or simulation failures.
- */
-export enum EscrowError {
-  /** The contract has not been initialized. */
-  NotInitialized = 1,
-  /** The contract was already initialized. */
-  AlreadyInitialized = 2,
-  /** The caller is not authorized for the requested operation. */
-  Unauthorized = 3,
-  /** No escrow exists for the supplied identifier. */
-  EscrowNotFound = 4,
-  /** The escrow is not in a state that permits the operation. */
-  InvalidStatus = 5,
-  /** The unlock timestamp has not been reached yet. */
-  UnlockTimeNotReached = 6,
-  /** The unlock timestamp has already passed. */
-  UnlockTimePassed = 7,
-  /** The supplied amount is zero. */
-  ZeroAmount = 8,
-  /** Basis points are invalid or do not sum to 10,000. */
-  InvalidBps = 9,
-  /** An arithmetic operation overflowed. */
-  ArithmeticOverflow = 10,
-  /** The token is not on the contract whitelist. */
-  TokenNotWhitelisted = 11,
-  /** The dispute split is invalid. */
-  InvalidDisputeSplit = 12,
-}
-
-/**
  * Arguments for resolving a disputed escrow through `resolve_dispute`.
  */
 export interface ResolveDisputeParams {

@@ -10,7 +10,7 @@
  * ```
  *
  * This module turns every code declared by `contracts/src/errors.rs`
- * (`EscrowError`, `#1`–`#30`) into a dedicated {@link ContractError} subclass
+ * (`EscrowError`, `#1`–`#38`) into a dedicated {@link ContractError} subclass
  * carrying:
  *
  * - the stable numeric `code` and the Rust enum `errorName`,
@@ -100,7 +100,28 @@ export enum ContractErrorCode {
   HashlockNotSet = 29,
   /** The escrow's secondary beneficiary is not registered. */
   SecondaryBeneficiaryNotFound = 30,
+  /** The KYC attestation signature or timestamp is invalid. */
+  InvalidKycSignature = 31,
+  /** The KYC attestation has expired or been superseded. */
+  KycAttestationExpired = 32,
+  /** The user does not have a verified on-chain KYC attestation. */
+  KycNotVerified = 33,
+  /** The atomic swap operation or route lookup failed. */
+  SwapFailed = 34,
+  /** The swap slippage tolerance or minimum return amount was exceeded. */
+  SlippageExceeded = 35,
+  /** The anchor's staked collateral balance is insufficient. */
+  InsufficientStake = 36,
+  /** The 14-day stake withdrawal cooldown period has not elapsed. */
+  StakeCooldownNotMet = 37,
+  /** No collateral stake record was found for the anchor. */
+  NoStakeFound = 38,
 }
+
+/**
+ * Alias for {@link ContractErrorCode} matching the Rust contract's `EscrowError` enum name.
+ */
+export { ContractErrorCode as EscrowError };
 
 /**
  * Documentation attached to one contract error code.
@@ -340,6 +361,62 @@ export const CONTRACT_ERROR_DEFINITIONS: readonly ContractErrorDefinition[] = [
     description: "The escrow's secondary beneficiary is not registered.",
     remediation:
       "Register a secondary beneficiary on the escrow before relying on fallback routing.",
+  },
+  {
+    code: ContractErrorCode.InvalidKycSignature,
+    name: "InvalidKycSignature",
+    description: "The KYC attestation signature or timestamp is invalid.",
+    remediation:
+      "Verify that the attestation timestamp does not exceed the current ledger time and that the Ed25519 signature covers `profile_hash || attested_at_le`.",
+  },
+  {
+    code: ContractErrorCode.KycAttestationExpired,
+    name: "KycAttestationExpired",
+    description: "The KYC attestation has expired or is older than the user's latest attestation.",
+    remediation:
+      "Request a fresh KYC attestation signed within the last 24 hours with a timestamp newer than any previously recorded attestation.",
+  },
+  {
+    code: ContractErrorCode.KycNotVerified,
+    name: "KycNotVerified",
+    description: "No verified on-chain KYC attestation exists for the user.",
+    remediation:
+      "Submit a valid oracle-signed KYC attestation via `verify_kyc_attestation` before querying or relying on KYC status.",
+  },
+  {
+    code: ContractErrorCode.SwapFailed,
+    name: "SwapFailed",
+    description: "The cross-currency swap failed or no swap route is recorded for the escrow.",
+    remediation:
+      "Confirm a valid swap route with at least two tokens was declared via `declare_swap_route` and that the target escrow exists.",
+  },
+  {
+    code: ContractErrorCode.SlippageExceeded,
+    name: "SlippageExceeded",
+    description: "The swap route minimum return amount was not met or is non-positive.",
+    remediation:
+      "Specify a positive `min_return_amount` within current pool liquidity and retry declaring or executing the swap route.",
+  },
+  {
+    code: ContractErrorCode.InsufficientStake,
+    name: "InsufficientStake",
+    description: "The anchor's staked collateral balance is smaller than the requested slash amount.",
+    remediation:
+      "Query `get_anchor_stake` to inspect the available staked balance and reduce the slash amount accordingly.",
+  },
+  {
+    code: ContractErrorCode.StakeCooldownNotMet,
+    name: "StakeCooldownNotMet",
+    description: "The 14-day anchor stake withdrawal cooldown period has not elapsed yet.",
+    remediation:
+      "Wait until 1,209,600 seconds (14 days) have passed since `staked_at` before calling `anchor_unstake`.",
+  },
+  {
+    code: ContractErrorCode.NoStakeFound,
+    name: "NoStakeFound",
+    description: "No collateral stake record exists for the specified anchor address.",
+    remediation:
+      "Deposit collateral with `anchor_stake` first or verify that you are querying the right anchor address.",
   },
 ];
 
@@ -687,6 +764,82 @@ export class SecondaryBeneficiaryNotFoundError extends ContractError {
   }
 }
 
+/** Raised when a KYC attestation signature or timestamp is invalid. */
+export class InvalidKycSignatureError extends ContractError {
+  constructor(details: ContractErrorDetails = {}) {
+    super(
+      CONTRACT_ERROR_CATALOG[ContractErrorCode.InvalidKycSignature],
+      details
+    );
+    this.name = "InvalidKycSignatureError";
+  }
+}
+
+/** Raised when a KYC attestation has expired or been superseded. */
+export class KycAttestationExpiredError extends ContractError {
+  constructor(details: ContractErrorDetails = {}) {
+    super(
+      CONTRACT_ERROR_CATALOG[ContractErrorCode.KycAttestationExpired],
+      details
+    );
+    this.name = "KycAttestationExpiredError";
+  }
+}
+
+/** Raised when no on-chain KYC attestation exists for a user. */
+export class KycNotVerifiedError extends ContractError {
+  constructor(details: ContractErrorDetails = {}) {
+    super(CONTRACT_ERROR_CATALOG[ContractErrorCode.KycNotVerified], details);
+    this.name = "KycNotVerifiedError";
+  }
+}
+
+/** Raised when a swap route is missing or a swap fails. */
+export class SwapFailedError extends ContractError {
+  constructor(details: ContractErrorDetails = {}) {
+    super(CONTRACT_ERROR_CATALOG[ContractErrorCode.SwapFailed], details);
+    this.name = "SwapFailedError";
+  }
+}
+
+/** Raised when swap slippage bounds are violated or invalid. */
+export class SlippageExceededError extends ContractError {
+  constructor(details: ContractErrorDetails = {}) {
+    super(CONTRACT_ERROR_CATALOG[ContractErrorCode.SlippageExceeded], details);
+    this.name = "SlippageExceededError";
+  }
+}
+
+/** Raised when an anchor's staked collateral is lower than required. */
+export class InsufficientStakeError extends ContractError {
+  constructor(details: ContractErrorDetails = {}) {
+    super(
+      CONTRACT_ERROR_CATALOG[ContractErrorCode.InsufficientStake],
+      details
+    );
+    this.name = "InsufficientStakeError";
+  }
+}
+
+/** Raised when unstaking is attempted before the 14-day cooldown expires. */
+export class StakeCooldownNotMetError extends ContractError {
+  constructor(details: ContractErrorDetails = {}) {
+    super(
+      CONTRACT_ERROR_CATALOG[ContractErrorCode.StakeCooldownNotMet],
+      details
+    );
+    this.name = "StakeCooldownNotMetError";
+  }
+}
+
+/** Raised when an anchor has no collateral stake on record. */
+export class NoStakeFoundError extends ContractError {
+  constructor(details: ContractErrorDetails = {}) {
+    super(CONTRACT_ERROR_CATALOG[ContractErrorCode.NoStakeFound], details);
+    this.name = "NoStakeFoundError";
+  }
+}
+
 /**
  * Fallback for a numeric code the SDK does not know yet.
  *
@@ -824,6 +977,22 @@ export function contractErrorFromCode(
       return new HashlockNotSetError(details);
     case ContractErrorCode.SecondaryBeneficiaryNotFound:
       return new SecondaryBeneficiaryNotFoundError(details);
+    case ContractErrorCode.InvalidKycSignature:
+      return new InvalidKycSignatureError(details);
+    case ContractErrorCode.KycAttestationExpired:
+      return new KycAttestationExpiredError(details);
+    case ContractErrorCode.KycNotVerified:
+      return new KycNotVerifiedError(details);
+    case ContractErrorCode.SwapFailed:
+      return new SwapFailedError(details);
+    case ContractErrorCode.SlippageExceeded:
+      return new SlippageExceededError(details);
+    case ContractErrorCode.InsufficientStake:
+      return new InsufficientStakeError(details);
+    case ContractErrorCode.StakeCooldownNotMet:
+      return new StakeCooldownNotMetError(details);
+    case ContractErrorCode.NoStakeFound:
+      return new NoStakeFoundError(details);
     default:
       return new UnknownContractError(code, details);
   }

@@ -1,14 +1,25 @@
 import assert from "node:assert";
+import { readFileSync } from "node:fs";
+import path from "node:path";
 import { describe, test } from "node:test";
 import {
   CONTRACT_ERROR_CATALOG,
   CONTRACT_ERROR_DEFINITIONS,
   ContractError,
   ContractErrorCode,
+  EscrowError,
   UnknownContractError,
   AdminNotFoundError,
   EscrowNotFoundError,
+  InsufficientStakeError,
   InvalidDisputeSplitError,
+  InvalidKycSignatureError,
+  KycAttestationExpiredError,
+  KycNotVerifiedError,
+  NoStakeFoundError,
+  SlippageExceededError,
+  StakeCooldownNotMetError,
+  SwapFailedError,
   UnauthorizedError,
   UnlockTimeNotReachedError,
   ZeroAmountError,
@@ -18,6 +29,7 @@ import {
   isContractError,
   parseContractError,
 } from "./errors";
+import { EscrowError as IndexEscrowError } from "./index";
 
 const CODES = Object.values(ContractErrorCode).filter(
   (value): value is ContractErrorCode => typeof value === "number"
@@ -58,10 +70,91 @@ describe("contract error catalogue", () => {
     assert.ok(contractErrorFromCode(8) instanceof ZeroAmountError);
     assert.ok(contractErrorFromCode(12) instanceof InvalidDisputeSplitError);
     assert.ok(contractErrorFromCode(23) instanceof AdminNotFoundError);
+    assert.ok(contractErrorFromCode(31) instanceof InvalidKycSignatureError);
+    assert.ok(contractErrorFromCode(32) instanceof KycAttestationExpiredError);
+    assert.ok(contractErrorFromCode(33) instanceof KycNotVerifiedError);
+    assert.ok(contractErrorFromCode(34) instanceof SwapFailedError);
+    assert.ok(contractErrorFromCode(35) instanceof SlippageExceededError);
+    assert.ok(contractErrorFromCode(36) instanceof InsufficientStakeError);
+    assert.ok(contractErrorFromCode(37) instanceof StakeCooldownNotMetError);
+    assert.ok(contractErrorFromCode(38) instanceof NoStakeFoundError);
     assert.notEqual(
       contractErrorFromCode(5).constructor,
       contractErrorFromCode(6).constructor
     );
+  });
+
+  test("parses contract error codes 31 through 38 into typed subclasses", () => {
+    const expectedSubclasses: Array<[number, new () => ContractError]> = [
+      [31, InvalidKycSignatureError],
+      [32, KycAttestationExpiredError],
+      [33, KycNotVerifiedError],
+      [34, SwapFailedError],
+      [35, SlippageExceededError],
+      [36, InsufficientStakeError],
+      [37, StakeCooldownNotMetError],
+      [38, NoStakeFoundError],
+    ];
+    for (const [code, ExpectedClass] of expectedSubclasses) {
+      const parsed = parseContractError(`HostError: Error(Contract, #${code})`);
+      assert.ok(parsed instanceof ExpectedClass, `code ${code} subclass mismatch`);
+      assert.strictEqual(parsed.code, code);
+    }
+  });
+
+  test("ContractErrorCode and EscrowError have 1:1 parity with all 38 Rust contract errors", () => {
+    const errorsRsPath = path.resolve(
+      __dirname,
+      "../../../contracts/src/errors.rs"
+    );
+    const rustSource = readFileSync(errorsRsPath, "utf8");
+    const enumMatch = /pub enum EscrowError\s*\{([\s\S]*?)\}/.exec(rustSource);
+    assert.ok(enumMatch, "Could not locate pub enum EscrowError in errors.rs");
+
+    const rustVariants: Array<{ name: string; code: number }> = [];
+    const variantPattern = /^\s*([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(\d+)\s*,?\s*$/gm;
+    let match: RegExpExecArray | null;
+    while ((match = variantPattern.exec(enumMatch[1])) !== null) {
+      rustVariants.push({ name: match[1], code: Number(match[2]) });
+    }
+
+    assert.strictEqual(rustVariants.length, 38);
+    assert.strictEqual(EscrowError, ContractErrorCode);
+    assert.strictEqual(IndexEscrowError, ContractErrorCode);
+
+    const codeNames = Object.keys(ContractErrorCode).filter((key) =>
+      Number.isNaN(Number(key))
+    );
+    const escrowErrorNames = Object.keys(EscrowError).filter((key) =>
+      Number.isNaN(Number(key))
+    );
+
+    assert.strictEqual(codeNames.length, rustVariants.length);
+    assert.strictEqual(escrowErrorNames.length, rustVariants.length);
+
+    for (const { name, code } of rustVariants) {
+      assert.strictEqual(
+        ContractErrorCode[name as keyof typeof ContractErrorCode],
+        code,
+        `ContractErrorCode.${name} mismatch`
+      );
+      assert.strictEqual(
+        ContractErrorCode[code],
+        name,
+        `ContractErrorCode[${code}] reverse lookup mismatch`
+      );
+      assert.strictEqual(
+        EscrowError[name as keyof typeof EscrowError],
+        code,
+        `EscrowError.${name} mismatch`
+      );
+      assert.strictEqual(
+        EscrowError[code],
+        name,
+        `EscrowError[${code}] reverse lookup mismatch`
+      );
+      assert.strictEqual(CONTRACT_ERROR_CATALOG[code]?.name, name);
+    }
   });
 
   test("escrow lock errors carry actionable remediation", () => {
