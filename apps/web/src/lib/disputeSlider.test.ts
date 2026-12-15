@@ -1,12 +1,20 @@
 import assert from "node:assert";
 import { describe, test } from "node:test";
+import * as React from "react";
+import { renderToStaticMarkup } from "react-dom/server";
 import {
+  DisputeSlider,
+  applySliderKeyStep,
+  clampBps,
   computeSplit,
   validateSplit,
   formatBps,
   disputeReducer,
   initialDisputeState,
+  parsePercentInputToBps,
   MAX_BPS,
+  SLIDER_STEP,
+  PAGE_STEP,
   type DisputeState,
 } from "../components/DisputeSlider";
 
@@ -115,5 +123,51 @@ describe("Arbiter dispute interface state logic", () => {
     assert.strictEqual(s.escrowId, "9");
     assert.strictEqual(s.payerBps, 2000);
     assert.strictEqual(s.beneficiaryBps, 8000);
+  });
+});
+
+describe("DisputeSlider keyboard step & numeric input sync", () => {
+  test("applySliderKeyStep handles Arrow, Page, Home, and End keys while preserving 10_000 bps sum", () => {
+    const right = applySliderKeyStep(6000, "ArrowRight");
+    assert.strictEqual(right, 6000 + SLIDER_STEP);
+    assert.strictEqual(validateSplit(right!, MAX_BPS - right!).valid, true);
+
+    const left = applySliderKeyStep(6000, "ArrowLeft");
+    assert.strictEqual(left, 6000 - SLIDER_STEP);
+    assert.strictEqual(validateSplit(left!, MAX_BPS - left!).valid, true);
+
+    const pageUp = applySliderKeyStep(6000, "PageUp");
+    assert.strictEqual(pageUp, 6000 + PAGE_STEP);
+
+    const pageDown = applySliderKeyStep(6000, "PageDown");
+    assert.strictEqual(pageDown, 6000 - PAGE_STEP);
+
+    assert.strictEqual(applySliderKeyStep(6000, "Home"), 0);
+    assert.strictEqual(applySliderKeyStep(6000, "End"), MAX_BPS);
+    assert.strictEqual(applySliderKeyStep(0, "ArrowLeft"), 0);
+    assert.strictEqual(applySliderKeyStep(MAX_BPS, "ArrowRight"), MAX_BPS);
+    assert.strictEqual(applySliderKeyStep(6000, "Enter"), null);
+  });
+
+  test("parsePercentInputToBps clamps out-of-range percentages to 0..10000 and rejects invalid strings", () => {
+    assert.strictEqual(parsePercentInputToBps("65"), 6500);
+    assert.strictEqual(parsePercentInputToBps("33.33"), 3333);
+    assert.strictEqual(parsePercentInputToBps("-15"), 0);
+    assert.strictEqual(parsePercentInputToBps("145"), MAX_BPS);
+    assert.strictEqual(parsePercentInputToBps(""), null);
+    assert.strictEqual(parsePercentInputToBps("abc"), null);
+    assert.strictEqual(clampBps(Number.NaN), 0);
+  });
+
+  test("DisputeSlider renders synchronized range and numeric inputs with accessible labels", () => {
+    const html = renderToStaticMarkup(
+      React.createElement(DisputeSlider, { payerBps: 7500, onChange: () => undefined })
+    );
+    assert.ok(html.includes('type="range"'));
+    assert.ok(html.includes('type="number"'));
+    assert.ok(html.includes('value="7500"'));
+    assert.ok(html.includes('value="75"'));
+    assert.ok(html.includes("Payer share (%)"));
+    assert.ok(html.includes('aria-valuetext="75% payer, 25% beneficiary"'));
   });
 });

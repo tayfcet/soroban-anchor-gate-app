@@ -6,7 +6,48 @@ import { Scale } from "lucide-react";
 
 export const MAX_BPS = 10000;
 export const SLIDER_STEP = 500;
+export const PAGE_STEP = 1000;
 export const DEFAULT_PAYER_BPS = 6000;
+
+export function clampBps(bps: number): number {
+  if (!Number.isFinite(bps)) return 0;
+  return Math.min(Math.max(Math.round(bps), 0), MAX_BPS);
+}
+
+export function applySliderKeyStep(
+  currentBps: number,
+  key: string,
+  step = SLIDER_STEP,
+  pageStep = PAGE_STEP
+): number | null {
+  const safe = clampBps(currentBps);
+  switch (key) {
+    case "ArrowRight":
+    case "ArrowUp":
+      return clampBps(safe + step);
+    case "ArrowLeft":
+    case "ArrowDown":
+      return clampBps(safe - step);
+    case "PageUp":
+      return clampBps(safe + pageStep);
+    case "PageDown":
+      return clampBps(safe - pageStep);
+    case "Home":
+      return 0;
+    case "End":
+      return MAX_BPS;
+    default:
+      return null;
+  }
+}
+
+export function parsePercentInputToBps(raw: string): number | null {
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  const pct = Number(trimmed);
+  if (!Number.isFinite(pct)) return null;
+  return clampBps(pct * 100);
+}
 
 export interface DisputeSplit {
   payerPct: number;
@@ -141,8 +182,37 @@ export function DisputeSlider({
   onChange,
   className,
 }: DisputeSliderProps) {
-  const { payerPct, beneficiaryPct } = computeSplit(payerBps);
+  const safePayerBps = clampBps(payerBps);
+  const { payerPct, beneficiaryPct } = computeSplit(safePayerBps);
+  const formattedPct = String(Number(payerPct.toFixed(2)));
+  const [draftInput, setDraftInput] = React.useState<string | null>(null);
   const sliderId = React.useId();
+  const inputId = React.useId();
+
+  const handleSliderKeyDown = (e: React.KeyboardEvent<HTMLInputElement>) => {
+    const nextBps = applySliderKeyStep(safePayerBps, e.key);
+    if (nextBps === null) return;
+    e.preventDefault();
+    setDraftInput(null);
+    onChange(nextBps);
+  };
+
+  const handleNumericChange = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const raw = e.target.value;
+    setDraftInput(raw);
+    const parsedBps = parsePercentInputToBps(raw);
+    if (parsedBps === null) return;
+    const numeric = Number(raw.trim());
+    if (Number.isFinite(numeric) && (numeric < 0 || numeric > 100)) {
+      setDraftInput(String(Number((parsedBps / 100).toFixed(2))));
+    }
+    onChange(parsedBps);
+  };
+
+  const handleNumericBlur = () => {
+    setDraftInput(null);
+  };
+
   return (
     <Card className={className}>
       <CardHeader>
@@ -165,7 +235,25 @@ export function DisputeSlider({
             <span className="font-semibold text-foreground">{beneficiaryPct.toFixed(2)}%</span>
           </div>
         </div>
-        <div className="space-y-1">
+        <div className="space-y-2">
+          <div className="flex items-center justify-between gap-3">
+            <label htmlFor={inputId} className="text-xs font-medium text-muted-foreground">
+              Payer share (%)
+            </label>
+            <input
+              id={inputId}
+              type="number"
+              min={0}
+              max={100}
+              step={1}
+              value={draftInput ?? formattedPct}
+              onFocus={() => setDraftInput(formattedPct)}
+              onChange={handleNumericChange}
+              onBlur={handleNumericBlur}
+              aria-label="Payer share percentage"
+              className="w-24 rounded-md border border-input bg-background px-2.5 py-1 text-right font-mono text-xs text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary"
+            />
+          </div>
           <label htmlFor={sliderId} className="sr-only">
             Settlement split percentage for payer
           </label>
@@ -175,12 +263,16 @@ export function DisputeSlider({
             min="0"
             max={MAX_BPS}
             step={SLIDER_STEP}
-            value={payerBps}
-            onChange={(e) => onChange(Number(e.target.value))}
+            value={safePayerBps}
+            onChange={(e) => {
+              setDraftInput(null);
+              onChange(clampBps(Number(e.target.value)));
+            }}
+            onKeyDown={handleSliderKeyDown}
             aria-label="Settlement split percentage for payer"
             aria-valuemin={0}
             aria-valuemax={MAX_BPS}
-            aria-valuenow={payerBps}
+            aria-valuenow={safePayerBps}
             aria-valuetext={`${payerPct.toFixed(0)}% payer, ${beneficiaryPct.toFixed(0)}% beneficiary`}
             className="w-full accent-primary h-2 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary rounded"
           />
