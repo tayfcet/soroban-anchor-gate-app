@@ -15,7 +15,13 @@ import { EscrowTable, type EscrowRow } from "../components/EscrowTable";
 import { DisputeSlider } from "../components/DisputeSlider";
 import { EvidenceUpload } from "../components/EvidenceUpload";
 import { EscrowWizard } from "../components/wizard/EscrowWizard";
-import { SimulationModal, explainSimulationError } from "../components/SimulationModal";
+import {
+  SimulationModal,
+  capturePreviousFocus,
+  explainSimulationError,
+  handleSimulationModalKeyDown,
+  restorePreviousFocus,
+} from "../components/SimulationModal";
 import { NetworkMismatchModal } from "../components/WalletProvider";
 import { CountdownTimer } from "../components/CountdownTimer";
 import { EscrowTimeline } from "../components/EscrowTimeline";
@@ -148,6 +154,82 @@ describe("a11y keyboard & focus-trap helpers", () => {
 
     assert.deepStrictEqual(selected, ["release", "dispute", "dispute", "release"]);
     assert.deepStrictEqual(focused, [0, 2, 2, 0]);
+  });
+
+  test("capturePreviousFocus captures external trigger and ignores dialog children or body", () => {
+    const dom = new JSDOM(`
+      <button id="trigger">Deposit</button>
+      <div id="dialog"><button id="inside">Cancel</button></div>
+    `);
+    const { document } = dom.window;
+    try {
+      const trigger = document.getElementById("trigger") as unknown as HTMLElement;
+      const dialog = document.getElementById("dialog") as unknown as HTMLElement;
+      const inside = document.getElementById("inside") as unknown as HTMLElement;
+
+      Object.defineProperty(document, "activeElement", { configurable: true, get: () => trigger });
+      assert.strictEqual(capturePreviousFocus(dialog, document), trigger);
+
+      Object.defineProperty(document, "activeElement", { configurable: true, get: () => inside });
+      assert.strictEqual(capturePreviousFocus(dialog, document), null);
+
+      Object.defineProperty(document, "activeElement", { configurable: true, get: () => document.body });
+      assert.strictEqual(capturePreviousFocus(dialog, document), null);
+    } finally {
+      dom.window.close();
+    }
+  });
+
+  test("restorePreviousFocus restores connected triggers and skips disconnected elements", () => {
+    let focused = 0;
+    const connected = { focus: () => { focused += 1; }, isConnected: true };
+    const detached = { focus: () => { focused += 10; }, isConnected: false };
+
+    assert.strictEqual(restorePreviousFocus(connected), true);
+    assert.strictEqual(focused, 1);
+    assert.strictEqual(restorePreviousFocus(detached), false);
+    assert.strictEqual(restorePreviousFocus(null), false);
+    assert.strictEqual(focused, 1);
+  });
+
+  test("handleSimulationModalKeyDown handles Escape dismissal and delegates Tab trapping", () => {
+    const dom = new JSDOM(`<div id="dlg"><button id="b1">Cancel</button><button id="b2">Confirm</button></div>`);
+    const { document } = dom.window;
+    const previousDocument = globalThis.document;
+    Object.assign(globalThis, { document });
+    try {
+      const dlg = document.getElementById("dlg") as unknown as HTMLElement;
+      const b1 = document.getElementById("b1") as unknown as HTMLButtonElement;
+      const b2 = document.getElementById("b2") as unknown as HTMLButtonElement;
+      let focusedId = "";
+      b1.focus = () => { focusedId = "b1"; };
+      b2.focus = () => { focusedId = "b2"; };
+
+      let canceled = 0;
+      let prevented = false;
+      const escHandled = handleSimulationModalKeyDown(
+        dlg,
+        { key: "Escape", defaultPrevented: false, preventDefault: () => { prevented = true; } } as unknown as KeyboardEvent,
+        () => { canceled += 1; }
+      );
+      assert.strictEqual(escHandled, true);
+      assert.strictEqual(prevented, true);
+      assert.strictEqual(canceled, 1);
+
+      Object.defineProperty(document, "activeElement", { configurable: true, get: () => b2 });
+      let tabPrevented = false;
+      const tabHandled = handleSimulationModalKeyDown(
+        dlg,
+        { key: "Tab", shiftKey: false, defaultPrevented: false, preventDefault: () => { tabPrevented = true; } } as unknown as KeyboardEvent,
+        () => { canceled += 1; }
+      );
+      assert.strictEqual(tabHandled, false);
+      assert.strictEqual(tabPrevented, true);
+      assert.strictEqual(focusedId, "b1");
+    } finally {
+      Object.assign(globalThis, { document: previousDocument });
+      dom.window.close();
+    }
   });
 });
 

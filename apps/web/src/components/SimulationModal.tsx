@@ -296,6 +296,50 @@ export function buildCostRows(summary: SimulationCostSummary): Array<{ label: st
   ];
 }
 
+export interface FocusableElement {
+  focus: () => void;
+  isConnected?: boolean;
+}
+
+/** Captures the active element outside the dialog before it opens so focus can be restored on close. */
+export function capturePreviousFocus(
+  dialog: HTMLElement | null,
+  doc?: Document
+): FocusableElement | null {
+  const activeDoc = doc ?? (typeof document !== "undefined" ? document : undefined);
+  const active = activeDoc?.activeElement as (Element & Partial<FocusableElement>) | null;
+  if (!active || active === activeDoc?.body) return null;
+  if (dialog && typeof dialog.contains === "function" && dialog.contains(active)) {
+    return null;
+  }
+  return typeof active.focus === "function" ? (active as FocusableElement) : null;
+}
+
+/** Restores keyboard focus to the trigger element if it is still connected in the DOM. */
+export function restorePreviousFocus(target: FocusableElement | null): boolean {
+  if (!target || typeof target.focus !== "function" || target.isConnected === false) {
+    return false;
+  }
+  target.focus();
+  return true;
+}
+
+/** Handles Escape dismissal and Tab focus trapping inside SimulationModal. */
+export function handleSimulationModalKeyDown(
+  dialog: HTMLElement | null,
+  e: KeyboardEvent,
+  onCancel: () => void
+): boolean {
+  if (e.defaultPrevented) return false;
+  if (e.key === "Escape") {
+    e.preventDefault();
+    onCancel();
+    return true;
+  }
+  trapDialogFocus(dialog, e);
+  return false;
+}
+
 export interface SimulationModalProps {
   open: boolean;
   state: SimulationModalState;
@@ -313,32 +357,44 @@ export function SimulationModal({ open, state, actionLabel, onConfirm, onCancel,
   const titleId = React.useId();
   const descId = React.useId();
   const dialogRef = React.useRef<HTMLDivElement>(null);
-  const previousFocusRef = React.useRef<HTMLElement | null>(null);
+  const previousFocusRef = React.useRef<FocusableElement | null>(null);
+  const wasOpenRef = React.useRef(false);
   const primaryRef = React.useRef<HTMLButtonElement>(null);
   const cancelRef = React.useRef<HTMLButtonElement>(null);
 
   React.useEffect(() => {
-    if (!open) {
-      previousFocusRef.current?.focus();
-      previousFocusRef.current = null;
+    if (open && !wasOpenRef.current) {
+      wasOpenRef.current = true;
+      previousFocusRef.current = capturePreviousFocus(dialogRef.current);
       return;
     }
-    if (!previousFocusRef.current && document.activeElement instanceof HTMLElement) {
-      previousFocusRef.current = document.activeElement;
+    if (!open && wasOpenRef.current) {
+      wasOpenRef.current = false;
+      restorePreviousFocus(previousFocusRef.current);
+      previousFocusRef.current = null;
     }
+  }, [open]);
+
+  React.useEffect(() => {
+    if (!open) return;
     const target = state.phase === "ready" ? primaryRef.current : cancelRef.current;
     target?.focus();
   }, [open, state.phase]);
 
   React.useEffect(() => {
+    return () => {
+      if (wasOpenRef.current) {
+        restorePreviousFocus(previousFocusRef.current);
+        previousFocusRef.current = null;
+        wasOpenRef.current = false;
+      }
+    };
+  }, []);
+
+  React.useEffect(() => {
     if (!open) return;
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") {
-        e.preventDefault();
-        onCancel();
-        return;
-      }
-      trapDialogFocus(dialogRef.current, e);
+      handleSimulationModalKeyDown(dialogRef.current, e, onCancel);
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
