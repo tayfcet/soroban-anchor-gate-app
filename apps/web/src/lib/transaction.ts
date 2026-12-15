@@ -292,3 +292,137 @@ export async function pollTransactionConfirmation(
     }s. Please check Stellar Expert for ledger finality.`
   );
 }
+
+export type PreimageEncoding = "utf8" | "hex";
+
+export function parsePreimageBytes(
+  preimage: string | Uint8Array,
+  encoding: PreimageEncoding = "utf8"
+): Uint8Array {
+  if (preimage instanceof Uint8Array) {
+    if (preimage.length === 0) {
+      throw new Error("Secret preimage cannot be empty");
+    }
+    return preimage;
+  }
+
+  if (typeof preimage !== "string" || preimage.length === 0) {
+    throw new Error("Secret preimage cannot be empty");
+  }
+
+  if (encoding === "hex") {
+    const clean = preimage.trim().replace(/^0x/i, "");
+    if (clean.length === 0 || clean.length % 2 !== 0 || !/^[0-9a-fA-F]+$/.test(clean)) {
+      throw new Error("Hex preimage must contain an even number of valid hexadecimal characters");
+    }
+    return Uint8Array.from(Buffer.from(clean, "hex"));
+  }
+
+  return new TextEncoder().encode(preimage);
+}
+
+export async function computePreimageSha256Hex(
+  preimage: string | Uint8Array,
+  encoding: PreimageEncoding = "utf8"
+): Promise<string> {
+  const bytes = parsePreimageBytes(preimage, encoding);
+
+  let subtle: SubtleCrypto | undefined;
+  if (typeof globalThis !== "undefined" && globalThis.crypto?.subtle) {
+    subtle = globalThis.crypto.subtle;
+  }
+
+  if (subtle) {
+    const digestInput = new Uint8Array(bytes.byteLength);
+    digestInput.set(bytes);
+    const hashBuffer = await subtle.digest("SHA-256", digestInput);
+    return Array.from(new Uint8Array(hashBuffer))
+      .map((b) => b.toString(16).padStart(2, "0"))
+      .join("");
+  }
+
+  const g = globalThis as unknown as { __non_webpack_require__?: (mod: string) => unknown };
+  const req = g.__non_webpack_require__ ?? (eval("require") as (mod: string) => unknown);
+  const nodeCrypto = req("crypto") as {
+    createHash: (alg: string) => { update: (d: Uint8Array) => { digest: (enc: string) => string } };
+  };
+  return nodeCrypto.createHash("sha256").update(bytes).digest("hex");
+}
+
+export interface HashlockVerificationResult {
+  matches: boolean;
+  computedHashHex: string;
+  expectedHashHex: string;
+}
+
+export async function verifyPreimageHashlock(
+  preimage: string | Uint8Array,
+  expectedHashlockHex: string,
+  encoding: PreimageEncoding = "utf8"
+): Promise<HashlockVerificationResult> {
+  const cleanExpected = (expectedHashlockHex ?? "").trim().replace(/^0x/i, "").toLowerCase();
+  if (!/^[0-9a-f]{64}$/.test(cleanExpected)) {
+    throw new Error("Expected hashlock must be a 64-character SHA-256 hex digest");
+  }
+  const computedHashHex = await computePreimageSha256Hex(preimage, encoding);
+  return {
+    matches: computedHashHex === cleanExpected,
+    computedHashHex,
+    expectedHashHex: cleanExpected,
+  };
+}
+
+export function buildReleaseWithPreimageCall(
+  contractId: string,
+  escrowId: bigint,
+  preimage: string | Uint8Array,
+  encoding: PreimageEncoding = "utf8"
+): xdr.Operation {
+  if (!contractId || !StrKey.isValidContract(contractId)) {
+    throw new Error(`Invalid contract ID: "${contractId}"`);
+  }
+  if (escrowId < 0n) {
+    throw new Error("escrowId cannot be negative");
+  }
+  const bytes = parsePreimageBytes(preimage, encoding);
+  const contract = new Contract(contractId);
+  return contract.call(
+    "release_with_preimage",
+    nativeToScVal(escrowId, { type: "u64" }),
+    xdr.ScVal.scvBytes(Buffer.from(bytes))
+  );
+}
+
+export function extractSignedTxXdr(signed: unknown): string {
+  if (typeof signed === "string" && signed.trim() !== "") {
+    return signed.trim();
+  }
+  if (signed && typeof signed === "object") {
+    const obj = signed as { signedTxXdr?: unknown; error?: unknown };
+    if (obj.error) {
+      const errMsg =
+        obj.error instanceof Error
+          ? obj.error.message
+          : typeof obj.error === "object" && obj.error !== null && "message" in obj.error
+            ? String((obj.error as { message?: unknown }).message)
+            : String(obj.error);
+      throw new Error(`Wallet rejected transaction signing: ${errMsg}`);
+    }
+    if (typeof obj.signedTxXdr === "string" && obj.signedTxXdr.trim() !== "") {
+      return obj.signedTxXdr.trim();
+    }
+  }
+  throw new Error("Freighter did not return a signed transaction");
+}
+
+export function buildStellarExpertTxUrl(
+  txHash: string,
+  networkPassphrase: string
+): string {
+  const network = /Public Global Stellar Network/i.test(networkPassphrase)
+    ? "public"
+    : /Futurenet/i.test(networkPassphrase)
+      ? "futurenet"
+      : "testnet";
+  return `https://stellar.expert/explorer/${network}/tx/${encodeURIComponent(txHash)}`;
+}
