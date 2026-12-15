@@ -6,6 +6,7 @@ import { Address, Contract, rpc, scValToNative } from "@stellar/stellar-sdk";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader } from "@/components/ui/card";
 import { EscrowWizard } from "@/components/wizard/EscrowWizard";
+import { AnchorStakeBadge } from "@/components/AnchorStakeBadge";
 import { DesktopNav, MobileNav } from "@/components/MobileNav";
 import { SorobanAnchorLogo } from "@/components/Logo";
 import { getAppConfig } from "@/lib/config";
@@ -129,7 +130,7 @@ export default function CreateEscrowPage() {
               {!wallet && <Button type="button" onClick={connect}>Connect Freighter</Button>}
             </div>
           </CardHeader>
-          <CardContent>
+          <CardContent className="space-y-6">
             <EscrowWizard
               walletAddress={wallet}
               tokens={TOKENS}
@@ -139,6 +140,7 @@ export default function CreateEscrowPage() {
               busy={busy}
               statusMessage={message}
             />
+            <AnchorStakeBadge anchorAddress={wallet} />
           </CardContent>
         </Card>
       </main>

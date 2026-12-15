@@ -40,6 +40,7 @@ import {
 import { Input } from "@/components/ui/input";
 import { DesktopNav, MobileNav } from "@/components/MobileNav";
 import { PaymentQR } from "@/components/PaymentQR";
+import { AnchorStakeBadge } from "@/components/AnchorStakeBadge";
 import { handleHorizontalButtonKeyDown } from "@/lib/a11y";
 import {
   SimulationModal,
@@ -1055,6 +1056,8 @@ export default function HomePage() {
                 </div>
               </CardContent>
             </Card>
+
+            <AnchorStakeBadge anchorAddress={beneficiary || anchorDisbursementAddress} />
           </aside>
         </div>
       </main>

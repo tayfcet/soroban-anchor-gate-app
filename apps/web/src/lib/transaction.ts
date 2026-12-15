@@ -6,6 +6,7 @@ import {
   TransactionBuilder,
   nativeToScVal,
   rpc,
+  scValToNative,
   xdr,
 } from "@stellar/stellar-sdk";
 import { parseTokenAmount } from "./crypto";
@@ -255,6 +256,145 @@ export async function submitSignedTransaction(
   }
 
   return sendResponse.hash;
+}
+
+export const ANCHOR_STAKE_COOLDOWN_SECS = 14n * 24n * 3600n;
+
+export interface AnchorStakeRecord {
+  token: string;
+  amount: bigint;
+  stakedAt: bigint;
+}
+
+export type AnchorStakeStatus = "active" | "cooldown-elapsed" | "unbonded";
+
+export interface AnchorStakeEvaluation {
+  status: AnchorStakeStatus;
+  amount: bigint;
+  token: string | null;
+  stakedAt: bigint | null;
+  cooldownEndsAt: bigint | null;
+  cooldownRemainingSecs: bigint;
+  isBonded: boolean;
+}
+
+function parseBigIntField(value: unknown): bigint | null {
+  if (typeof value === "bigint") return value;
+  if (typeof value === "number" && Number.isFinite(value) && Number.isInteger(value)) {
+    return BigInt(value);
+  }
+  if (typeof value === "string" && /^-?\d+$/.test(value.trim())) {
+    return BigInt(value.trim());
+  }
+  return null;
+}
+
+export function buildGetAnchorStakeCall(
+  contractId: string,
+  anchorAddress: string
+): xdr.Operation {
+  if (!contractId || !StrKey.isValidContract(contractId)) {
+    throw new Error(`Invalid contract ID: "${contractId}"`);
+  }
+  if (
+    !anchorAddress ||
+    (!StrKey.isValidEd25519PublicKey(anchorAddress) &&
+      !StrKey.isValidContract(anchorAddress))
+  ) {
+    throw new Error(`Invalid anchor address: "${anchorAddress}"`);
+  }
+  const contract = new Contract(contractId);
+  return contract.call("get_anchor_stake", new Address(anchorAddress).toScVal());
+}
+
+export function decodeAnchorStake(raw: unknown): AnchorStakeRecord | null {
+  if (raw === null || raw === undefined) return null;
+
+  let value: unknown = raw;
+  if (raw instanceof xdr.ScVal) {
+    try {
+      value = scValToNative(raw as xdr.ScVal);
+    } catch {
+      return null;
+    }
+  }
+
+  if (!value || typeof value !== "object") return null;
+  const obj = value as Record<string, unknown>;
+
+  const rawToken =
+    typeof obj.token === "string"
+      ? obj.token.trim()
+      : obj.token && typeof (obj.token as { toString?: () => string }).toString === "function"
+        ? String((obj.token as { toString: () => string }).toString()).trim()
+        : "";
+
+  if (!StrKey.isValidContract(rawToken) && !StrKey.isValidEd25519PublicKey(rawToken)) {
+    return null;
+  }
+
+  const amount = parseBigIntField(obj.amount);
+  const stakedAt = parseBigIntField(obj.staked_at ?? obj.stakedAt);
+  if (amount === null || amount <= 0n || stakedAt === null || stakedAt < 0n) {
+    return null;
+  }
+
+  return {
+    token: rawToken,
+    amount,
+    stakedAt,
+  };
+}
+
+export function evaluateAnchorStakeStatus(
+  stake: AnchorStakeRecord | null,
+  nowUnixSecs: bigint = BigInt(Math.floor(Date.now() / 1000))
+): AnchorStakeEvaluation {
+  if (!stake || stake.amount <= 0n) {
+    return {
+      status: "unbonded",
+      amount: 0n,
+      token: null,
+      stakedAt: null,
+      cooldownEndsAt: null,
+      cooldownRemainingSecs: 0n,
+      isBonded: false,
+    };
+  }
+
+  const cooldownEndsAt = stake.stakedAt + ANCHOR_STAKE_COOLDOWN_SECS;
+  if (nowUnixSecs < cooldownEndsAt) {
+    return {
+      status: "active",
+      amount: stake.amount,
+      token: stake.token,
+      stakedAt: stake.stakedAt,
+      cooldownEndsAt,
+      cooldownRemainingSecs: cooldownEndsAt - nowUnixSecs,
+      isBonded: true,
+    };
+  }
+
+  return {
+    status: "cooldown-elapsed",
+    amount: stake.amount,
+    token: stake.token,
+    stakedAt: stake.stakedAt,
+    cooldownEndsAt,
+    cooldownRemainingSecs: 0n,
+    isBonded: true,
+  };
+}
+
+export function formatStakeBaseUnits(amount: bigint, decimals: number = 7): string {
+  const neg = amount < 0n;
+  const abs = neg ? -amount : amount;
+  const scale = 10n ** BigInt(decimals);
+  const whole = abs / scale;
+  const frac = abs % scale;
+  if (frac === 0n) return `${neg ? "-" : ""}${whole}`;
+  const fracStr = frac.toString().padStart(decimals, "0").replace(/0+$/, "");
+  return `${neg ? "-" : ""}${whole}.${fracStr}`;
 }
 
 export async function pollTransactionConfirmation(
