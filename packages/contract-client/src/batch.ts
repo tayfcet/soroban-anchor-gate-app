@@ -53,6 +53,9 @@ import type { ContractError } from "./errors";
 /** Default transaction timeout, in seconds, applied when none is supplied. */
 export const DEFAULT_TRANSACTION_TIMEOUT_SECONDS = 30;
 
+/** Default upper bound on the number of calls/envelopes in a single batch. */
+export const MAX_BATCH_SIZE = 20;
+
 /**
  * Everything needed to assemble one contract invocation offline.
  */
@@ -161,6 +164,41 @@ export interface SignedXDRSubmission {
   attempts: number;
   /** Milliseconds between the first poll and settlement. */
   elapsedMs: number;
+}
+
+/**
+ * Per-envelope outcome produced by {@link submitSignedBatchXDR}.
+ */
+export type BatchSubmissionItem =
+  | {
+      /** Zero-based position of the envelope in the submitted batch. */
+      index: number;
+      /** Indicates the envelope settled on Soroban RPC. */
+      ok: true;
+      /** Settled submission receipt. */
+      submission: SignedXDRSubmission;
+    }
+  | {
+      /** Zero-based position of the envelope in the submitted batch. */
+      index: number;
+      /** Indicates the envelope failed, timed out, or was rejected. */
+      ok: false;
+      /** Normalized failure diagnostic for this envelope. */
+      error: Error;
+    };
+
+/**
+ * Aggregated batch submission report summarizing per-item outcomes.
+ */
+export interface BatchSubmissionSummary {
+  /** Total number of envelopes submitted in the batch. */
+  total: number;
+  /** Number of envelopes that settled with `SUCCESS`. */
+  succeeded: number;
+  /** Number of envelopes that failed or were rejected. */
+  failed: number;
+  /** Ordered per-envelope results and error diagnostics. */
+  items: BatchSubmissionItem[];
 }
 
 const SEQUENCE_PATTERN = /^\d+$/;
@@ -430,4 +468,136 @@ export async function submitSignedXDR(
       }
     );
   }
+}
+
+/**
+ * Assembles an ordered batch of contract calls into unsigned base64
+ * transaction envelopes without contacting RPC.
+ *
+ * Calls sharing the same `sourceAccount` must strictly increment their current
+ * sequence number by `1` (`BigInt(prev) + 1n`), matching Stellar's sequential
+ * account-nonce model. Independent source accounts maintain separate sequence
+ * counters.
+ *
+ * @param calls - Non-empty array of contract invocations (at most `maxBatchSize`).
+ * @param options - Optional batch settings (`maxBatchSize` defaults to {@link MAX_BATCH_SIZE}).
+ * @returns Ordered array of unsigned base64 transaction envelopes.
+ * @throws {TypeError} If `calls` is not an array or `options` is malformed.
+ * @throws {RangeError} If `maxBatchSize` is invalid or `calls.length` exceeds it.
+ * @throws {Error} If `calls` is empty, any call is invalid, or same-account
+ *   sequence numbers do not strictly increment by `1`.
+ */
+export function buildUnsignedBatchXDR(
+  calls: readonly ContractCall[],
+  options: { maxBatchSize?: number } = {}
+): string[] {
+  if (!Array.isArray(calls)) {
+    throw new TypeError("calls must be an array of ContractCall items.");
+  }
+  if (calls.length === 0) {
+    throw new Error("Batch cannot be empty; provide at least one contract call.");
+  }
+  if (
+    options === null ||
+    typeof options !== "object" ||
+    Array.isArray(options)
+  ) {
+    throw new TypeError("Batch options must be an object.");
+  }
+
+  const maxBatchSize = options.maxBatchSize ?? MAX_BATCH_SIZE;
+  if (
+    typeof maxBatchSize !== "number" ||
+    !Number.isInteger(maxBatchSize) ||
+    maxBatchSize <= 0
+  ) {
+    throw new RangeError("maxBatchSize must be a positive integer.");
+  }
+  if (calls.length > maxBatchSize) {
+    throw new RangeError(
+      `Batch size ${calls.length} exceeds maximum allowed size of ${maxBatchSize}.`
+    );
+  }
+
+  const lastSequenceByAccount = new Map<string, bigint>();
+  const envelopes: string[] = [];
+
+  for (let index = 0; index < calls.length; index++) {
+    const call = calls[index];
+    const xdrEnvelope = buildUnsignedXDR(call);
+    const sequence = BigInt(call.sequence);
+    const previousSequence = lastSequenceByAccount.get(call.sourceAccount);
+    if (previousSequence !== undefined && sequence !== previousSequence + 1n) {
+      throw new Error(
+        `Batch call at index ${index} for ${call.sourceAccount} must increment sequence to ${
+          previousSequence + 1n
+        } (got ${sequence}).`
+      );
+    }
+    lastSequenceByAccount.set(call.sourceAccount, sequence);
+    envelopes.push(xdrEnvelope);
+  }
+
+  return envelopes;
+}
+
+/**
+ * Submits a batch of signed base64 envelopes sequentially through Soroban RPC
+ * and collects per-item outcomes without rejecting on partial failures.
+ *
+ * @param signedEnvelopes - Non-empty array of signed base64 envelopes.
+ * @param options - Network passphrase plus RPC server or client configuration.
+ * @returns Ordered per-item outcomes carrying either the settled receipt or
+ *   the normalized `Error` diagnostic.
+ * @throws {TypeError} If `signedEnvelopes` is not an array or `options` is missing.
+ * @throws {Error} If `signedEnvelopes` is empty or `options` lacks a passphrase,
+ *   server, or valid client configuration.
+ */
+export async function submitSignedBatchXDR(
+  signedEnvelopes: readonly string[],
+  options: SubmitSignedXDROptions
+): Promise<BatchSubmissionItem[]> {
+  if (!Array.isArray(signedEnvelopes)) {
+    throw new TypeError("signedEnvelopes must be an array of base64 envelopes.");
+  }
+  if (signedEnvelopes.length === 0) {
+    throw new Error(
+      "Batch cannot be empty; provide at least one signed envelope."
+    );
+  }
+  if (!options || typeof options !== "object") {
+    throw new TypeError("Submission options are required.");
+  }
+  if (
+    typeof options.networkPassphrase !== "string" ||
+    options.networkPassphrase.trim() === ""
+  ) {
+    throw new Error("Network passphrase cannot be empty");
+  }
+  if (!options.server) {
+    if (!options.config) {
+      throw new Error("Either options.server or options.config must be provided");
+    }
+    validateClientConfig(options.config);
+  }
+
+  const results: BatchSubmissionItem[] = [];
+  for (let index = 0; index < signedEnvelopes.length; index++) {
+    try {
+      const submission = await submitSignedXDR(signedEnvelopes[index], options);
+      results.push({ index, ok: true, submission });
+    } catch (caught) {
+      const error =
+        caught instanceof Error
+          ? caught
+          : new Error(
+              typeof caught === "string"
+                ? caught
+                : "Unknown batch submission failure",
+              { cause: caught }
+            );
+      results.push({ index, ok: false, error });
+    }
+  }
+  return results;
 }

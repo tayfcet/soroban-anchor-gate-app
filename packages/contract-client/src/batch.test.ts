@@ -3,18 +3,27 @@ import { describe, test } from "node:test";
 import {
   FeeBumpTransaction,
   Keypair,
+  Networks,
+  Transaction,
   TransactionBuilder,
   nativeToScVal,
   rpc,
 } from "@stellar/stellar-sdk";
 import {
   DEFAULT_TRANSACTION_TIMEOUT_SECONDS,
+  MAX_BATCH_SIZE,
   TransactionSubmissionError,
+  buildUnsignedBatchXDR,
   buildUnsignedXDR,
   decodeTransactionXDR,
+  submitSignedBatchXDR,
   submitSignedXDR,
 } from "./batch";
-import type { ContractCall } from "./batch";
+import type {
+  BatchSubmissionItem,
+  BatchSubmissionSummary,
+  ContractCall,
+} from "./batch";
 import { MockWalletAdapter } from "./wallets";
 
 const contractId =
@@ -340,5 +349,421 @@ describe("submitSignedXDR", () => {
     const signed = await signedEnvelope();
     const parsed = TransactionBuilder.fromXDR(signed, TESTNET_PASSPHRASE);
     assert.equal(parsed.signatures.length, 1);
+  });
+
+  test("rejects signed fee-bump envelopes without contacting RPC", async () => {
+    const innerKeypair = Keypair.random();
+    const feeKeypair = Keypair.random();
+    const innerUnsigned = buildUnsignedXDR(
+      invocation({ sourceAccount: innerKeypair.publicKey() })
+    );
+    const innerTx = TransactionBuilder.fromXDR(
+      innerUnsigned,
+      TESTNET_PASSPHRASE
+    ) as Transaction;
+    innerTx.sign(innerKeypair);
+    const feeBump = TransactionBuilder.buildFeeBumpTransaction(
+      feeKeypair.publicKey(),
+      "200",
+      innerTx,
+      TESTNET_PASSPHRASE
+    );
+    feeBump.sign(feeKeypair);
+
+    let sent = false;
+    const server = {
+      sendTransaction: async () => {
+        sent = true;
+        return { status: "PENDING", hash: HASH };
+      },
+      getTransaction: async () => ({ status: "SUCCESS" }),
+    } as unknown as SubmissionServer;
+
+    const error = await submitSignedXDR(feeBump.toXDR(), {
+      networkPassphrase: TESTNET_PASSPHRASE,
+      server,
+    }).catch((caught: unknown) => caught);
+
+    assert.ok(error instanceof TransactionSubmissionError);
+    assert.equal(error.kind, "rejected");
+    assert.match(error.message, /Fee-bump envelopes are not supported/);
+    assert.equal(sent, false);
+  });
+});
+
+describe("buildUnsignedBatchXDR", () => {
+  test("rejects empty, non-array, and invalid batch size inputs", () => {
+    assert.throws(
+      () => buildUnsignedBatchXDR("not-an-array" as unknown as ContractCall[]),
+      TypeError
+    );
+    assert.throws(() => buildUnsignedBatchXDR([]), /Batch cannot be empty/);
+    assert.throws(
+      () => buildUnsignedBatchXDR([invocation()], { maxBatchSize: 0 }),
+      RangeError
+    );
+    assert.throws(
+      () => buildUnsignedBatchXDR([invocation()], { maxBatchSize: -1 }),
+      RangeError
+    );
+    assert.throws(
+      () => buildUnsignedBatchXDR([invocation()], { maxBatchSize: 1.5 }),
+      RangeError
+    );
+    assert.throws(
+      () => buildUnsignedBatchXDR([invocation()], null as unknown as { maxBatchSize?: number }),
+      TypeError
+    );
+  });
+
+  test("accepts MAX_BATCH_SIZE calls and rejects MAX_BATCH_SIZE + 1", () => {
+    assert.equal(MAX_BATCH_SIZE, 20);
+    const sourceAccount = Keypair.random().publicKey();
+    const validCalls = Array.from({ length: MAX_BATCH_SIZE }, (_, i) =>
+      invocation({
+        sourceAccount,
+        sequence: String(1000n + BigInt(i)),
+        args: [nativeToScVal(BigInt(i + 1), { type: "u64" })],
+      })
+    );
+
+    const xdrs = buildUnsignedBatchXDR(validCalls);
+    assert.equal(xdrs.length, MAX_BATCH_SIZE);
+    for (let i = 0; i < xdrs.length; i++) {
+      const decoded = decodeTransactionXDR(xdrs[i], TESTNET_PASSPHRASE);
+      if (decoded instanceof FeeBumpTransaction) throw new Error("unexpected");
+      assert.equal(decoded.sequence, String(1001n + BigInt(i)));
+    }
+
+    const tooManyCalls = [
+      ...validCalls,
+      invocation({
+        sourceAccount,
+        sequence: String(1000n + BigInt(MAX_BATCH_SIZE)),
+      }),
+    ];
+    assert.throws(
+      () => buildUnsignedBatchXDR(tooManyCalls),
+      (err: unknown) =>
+        err instanceof RangeError &&
+        new RegExp(`exceeds maximum allowed size of ${MAX_BATCH_SIZE}`).test(
+          err.message
+        )
+    );
+
+    // Custom maxBatchSize override
+    assert.throws(
+      () =>
+        buildUnsignedBatchXDR(validCalls.slice(0, 3), { maxBatchSize: 2 }),
+      RangeError
+    );
+  });
+
+  test("enforces strict +1 sequence increments per account while keeping accounts independent", () => {
+    const accountA = Keypair.random().publicKey();
+    const accountB = Keypair.random().publicKey();
+
+    const validInterleaved = buildUnsignedBatchXDR([
+      invocation({ sourceAccount: accountA, sequence: "10" }),
+      invocation({ sourceAccount: accountB, sequence: "500" }),
+      invocation({ sourceAccount: accountA, sequence: "11" }),
+      invocation({ sourceAccount: accountB, sequence: "501" }),
+      invocation({ sourceAccount: accountA, sequence: "12" }),
+    ]);
+    assert.equal(validInterleaved.length, 5);
+    const decodedSequences = validInterleaved.map((xdr) => {
+      const tx = decodeTransactionXDR(xdr, TESTNET_PASSPHRASE);
+      if (tx instanceof FeeBumpTransaction) throw new Error("unexpected");
+      return [tx.source, tx.sequence];
+    });
+    assert.deepStrictEqual(decodedSequences, [
+      [accountA, "11"],
+      [accountB, "501"],
+      [accountA, "12"],
+      [accountB, "502"],
+      [accountA, "13"],
+    ]);
+
+    // Duplicate sequence for same account fails
+    assert.throws(
+      () =>
+        buildUnsignedBatchXDR([
+          invocation({ sourceAccount: accountA, sequence: "10" }),
+          invocation({ sourceAccount: accountA, sequence: "10" }),
+        ]),
+      /must increment sequence to 11 \(got 10\)/
+    );
+
+    // Skipped sequence for same account fails
+    assert.throws(
+      () =>
+        buildUnsignedBatchXDR([
+          invocation({ sourceAccount: accountA, sequence: "10" }),
+          invocation({ sourceAccount: accountA, sequence: "12" }),
+        ]),
+      /must increment sequence to 11 \(got 12\)/
+    );
+
+    // Decreasing sequence across interleaved calls fails
+    assert.throws(
+      () =>
+        buildUnsignedBatchXDR([
+          invocation({ sourceAccount: accountA, sequence: "10" }),
+          invocation({ sourceAccount: accountB, sequence: "500" }),
+          invocation({ sourceAccount: accountA, sequence: "9" }),
+        ]),
+      /must increment sequence to 11 \(got 9\)/
+    );
+  });
+});
+
+describe("submitSignedBatchXDR", () => {
+  test("rejects empty, non-array, or invalid options inputs", async () => {
+    await assert.rejects(
+      () =>
+        submitSignedBatchXDR("not-array" as unknown as string[], {
+          networkPassphrase: TESTNET_PASSPHRASE,
+          server: fakeServer({}, {}),
+        }),
+      TypeError
+    );
+    await assert.rejects(
+      () =>
+        submitSignedBatchXDR([], {
+          networkPassphrase: TESTNET_PASSPHRASE,
+          server: fakeServer({}, {}),
+        }),
+      /Batch cannot be empty/
+    );
+    await assert.rejects(
+      () =>
+        submitSignedBatchXDR(["AAAA"], null as unknown as Parameters<typeof submitSignedBatchXDR>[1]),
+      TypeError
+    );
+    await assert.rejects(
+      () =>
+        submitSignedBatchXDR(["AAAA"], {
+          networkPassphrase: "   ",
+          server: fakeServer({}, {}),
+        }),
+      /Network passphrase cannot be empty/
+    );
+    await assert.rejects(
+      () =>
+        submitSignedBatchXDR(["AAAA"], {
+          networkPassphrase: TESTNET_PASSPHRASE,
+        }),
+      /Either options.server or options.config/
+    );
+  });
+
+  test("submits sequentially and collects partial failure diagnostics without unhandled rejections", async () => {
+    const unhandled: unknown[] = [];
+    const onUnhandled = (reason: unknown) => {
+      unhandled.push(reason);
+    };
+    process.on("unhandledRejection", onUnhandled);
+
+    try {
+      const keypair = Keypair.random();
+      const unsignedBatch = buildUnsignedBatchXDR([
+        invocation({ sourceAccount: keypair.publicKey(), sequence: "100" }),
+        invocation({ sourceAccount: keypair.publicKey(), sequence: "101" }),
+        invocation({ sourceAccount: keypair.publicKey(), sequence: "102" }),
+        invocation({ sourceAccount: keypair.publicKey(), sequence: "103" }),
+        invocation({ sourceAccount: keypair.publicKey(), sequence: "104" }),
+      ]);
+      const signedBatch = unsignedBatch.map((xdr) => {
+        const tx = TransactionBuilder.fromXDR(
+          xdr,
+          TESTNET_PASSPHRASE
+        ) as Transaction;
+        tx.sign(keypair);
+        return tx.toXDR();
+      });
+
+      // Also build an unsigned envelope, a corrupt envelope, a fee-bump envelope,
+      // and a wrong-network (Mainnet-signed) envelope to verify batch item failures.
+      const feeKeypair = Keypair.random();
+      const innerTx = TransactionBuilder.fromXDR(
+        unsignedBatch[0],
+        TESTNET_PASSPHRASE
+      ) as Transaction;
+      innerTx.sign(keypair);
+      const feeBump = TransactionBuilder.buildFeeBumpTransaction(
+        feeKeypair.publicKey(),
+        "200",
+        innerTx,
+        TESTNET_PASSPHRASE
+      );
+      feeBump.sign(feeKeypair);
+
+      const mainnetUnsigned = buildUnsignedXDR(
+        invocation({
+          sourceAccount: keypair.publicKey(),
+          sequence: "105",
+          networkPassphrase: Networks.PUBLIC,
+        })
+      );
+      const mainnetTx = TransactionBuilder.fromXDR(
+        mainnetUnsigned,
+        Networks.PUBLIC
+      ) as Transaction;
+      mainnetTx.sign(keypair);
+      const wrongNetworkSigned = mainnetTx.toXDR();
+
+      // Verify offline hash mismatch on wrong-network decoding
+      const decodedWrongNetwork = decodeTransactionXDR(
+        wrongNetworkSigned,
+        TESTNET_PASSPHRASE
+      ) as Transaction;
+      assert.equal(
+        keypair.verify(
+          decodedWrongNetwork.hash(),
+          decodedWrongNetwork.signatures[0].signature
+        ),
+        false
+      );
+
+      const allEnvelopes = [
+        signedBatch[0], // 0: SUCCESS
+        signedBatch[1], // 1: ERROR (rejected)
+        signedBatch[2], // 2: TRY_AGAIN_LATER (retryable)
+        signedBatch[3], // 3: FAILED (failed)
+        signedBatch[4], // 4: timeout
+        unsignedBatch[0], // 5: unsigned rejected pre-RPC
+        feeBump.toXDR(), // 6: fee-bump rejected pre-RPC
+        "CORRUPT_XDR", // 7: corrupt XDR decode failure
+        wrongNetworkSigned, // 8: wrong-network rejected by Testnet RPC (tx_bad_auth)
+      ];
+
+      const hashes = [
+        "11".repeat(32),
+        "22".repeat(32),
+        "33".repeat(32),
+        "44".repeat(32),
+        "55".repeat(32),
+        "66".repeat(32),
+      ];
+      let rpcCallIndex = 0;
+      const sendOrder: string[] = [];
+
+      const server = {
+        sendTransaction: async (tx: Transaction) => {
+          sendOrder.push(tx.toXDR());
+          const idx = rpcCallIndex++;
+          if (idx === 0) return { status: "PENDING", hash: hashes[0] };
+          if (idx === 1) return { status: "ERROR", hash: hashes[1] };
+          if (idx === 2) return { status: "TRY_AGAIN_LATER" };
+          if (idx === 3) return { status: "PENDING", hash: hashes[3] };
+          if (idx === 4) return { status: "PENDING", hash: hashes[4] };
+          return { status: "ERROR", hash: hashes[5] };
+        },
+        getTransaction: async (hash: string) => {
+          if (hash === hashes[0]) return { status: "SUCCESS", ledger: 101 };
+          if (hash === hashes[3]) return { status: "FAILED", ledger: 102 };
+          return { status: "NOT_FOUND" };
+        },
+      } as unknown as SubmissionServer;
+
+      const items: BatchSubmissionItem[] = await submitSignedBatchXDR(
+        allEnvelopes,
+        {
+          networkPassphrase: TESTNET_PASSPHRASE,
+          server,
+          timeoutMs: 1,
+          initialDelayMs: 1,
+          maxDelayMs: 1,
+        }
+      );
+
+      // Wait one macrotask tick to ensure no delayed unhandled rejections fire
+      await new Promise((resolve) => setTimeout(resolve, 10));
+
+      assert.equal(unhandled.length, 0);
+      assert.equal(items.length, allEnvelopes.length);
+      assert.equal(sendOrder.length, 6); // 5 signed + wrongNetworkSigned; 5,6,7 skipped RPC
+
+      const summary: BatchSubmissionSummary = {
+        total: items.length,
+        succeeded: items.filter((item) => item.ok).length,
+        failed: items.filter((item) => !item.ok).length,
+        items,
+      };
+      assert.equal(summary.total, 9);
+      assert.equal(summary.succeeded, 1);
+      assert.equal(summary.failed, 8);
+
+      // 0: SUCCESS
+      assert.equal(items[0].index, 0);
+      assert.equal(items[0].ok, true);
+      if (items[0].ok) {
+        assert.equal(items[0].submission.hash, hashes[0]);
+        assert.equal(items[0].submission.ledger, 101);
+      }
+
+      // 1: ERROR -> TransactionSubmissionError("rejected")
+      assert.equal(items[1].ok, false);
+      if (!items[1].ok) {
+        assert.ok(items[1].error instanceof TransactionSubmissionError);
+        assert.equal(items[1].error.kind, "rejected");
+        assert.equal(items[1].error.hash, hashes[1]);
+      }
+
+      // 2: TRY_AGAIN_LATER -> TransactionSubmissionError("retryable")
+      assert.equal(items[2].ok, false);
+      if (!items[2].ok) {
+        assert.ok(items[2].error instanceof TransactionSubmissionError);
+        assert.equal(items[2].error.kind, "retryable");
+        assert.equal(items[2].error.retryable, true);
+      }
+
+      // 3: FAILED -> TransactionSubmissionError("failed")
+      assert.equal(items[3].ok, false);
+      if (!items[3].ok) {
+        assert.ok(items[3].error instanceof TransactionSubmissionError);
+        assert.equal(items[3].error.kind, "failed");
+        assert.equal(items[3].error.hash, hashes[3]);
+      }
+
+      // 4: timeout -> TransactionSubmissionError("timeout")
+      assert.equal(items[4].ok, false);
+      if (!items[4].ok) {
+        assert.ok(items[4].error instanceof TransactionSubmissionError);
+        assert.equal(items[4].error.kind, "timeout");
+        assert.equal(items[4].error.hash, hashes[4]);
+      }
+
+      // 5: unsigned -> rejected pre-RPC
+      assert.equal(items[5].ok, false);
+      if (!items[5].ok) {
+        assert.ok(items[5].error instanceof TransactionSubmissionError);
+        assert.equal(items[5].error.kind, "rejected");
+        assert.match(items[5].error.message, /not signed/);
+      }
+
+      // 6: fee-bump -> rejected pre-RPC
+      assert.equal(items[6].ok, false);
+      if (!items[6].ok) {
+        assert.ok(items[6].error instanceof TransactionSubmissionError);
+        assert.equal(items[6].error.kind, "rejected");
+        assert.match(items[6].error.message, /Fee-bump envelopes are not supported/);
+      }
+
+      // 7: corrupt XDR -> Error
+      assert.equal(items[7].ok, false);
+      if (!items[7].ok) {
+        assert.match(items[7].error.message, /Invalid transaction XDR/);
+      }
+
+      // 8: wrong-network envelope rejected by RPC
+      assert.equal(items[8].ok, false);
+      if (!items[8].ok) {
+        assert.ok(items[8].error instanceof TransactionSubmissionError);
+        assert.equal(items[8].error.kind, "rejected");
+      }
+    } finally {
+      process.off("unhandledRejection", onUnhandled);
+    }
   });
 });
