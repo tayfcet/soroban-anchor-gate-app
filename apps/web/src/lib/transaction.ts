@@ -292,3 +292,113 @@ export async function pollTransactionConfirmation(
     }s. Please check Stellar Expert for ledger finality.`
   );
 }
+
+export interface MutualSettlementValidation {
+  valid: boolean;
+  beneficiaryBps: number;
+  error?: string;
+}
+
+export function validateMutualSettlementBps(
+  payerBps: number
+): MutualSettlementValidation {
+  if (!Number.isInteger(payerBps) || payerBps < 0 || payerBps > 10_000) {
+    return {
+      valid: false,
+      beneficiaryBps: 0,
+      error: "Payer basis points must be an integer between 0 and 10,000.",
+    };
+  }
+  return {
+    valid: true,
+    beneficiaryBps: 10_000 - payerBps,
+  };
+}
+
+function assertValidContractAndCaller(contractId: string, caller: string): void {
+  if (!contractId || !StrKey.isValidContract(contractId)) {
+    throw new Error(`Invalid contract ID: "${contractId}"`);
+  }
+  if (
+    !caller ||
+    (!StrKey.isValidEd25519PublicKey(caller) && !StrKey.isValidContract(caller))
+  ) {
+    throw new Error(`Invalid caller address: "${caller}"`);
+  }
+}
+
+export function buildProposeSettlementCall(
+  contractId: string,
+  escrowId: bigint,
+  caller: string,
+  payerBps: number
+): xdr.Operation {
+  assertValidContractAndCaller(contractId, caller);
+  if (escrowId < 0n) {
+    throw new Error("escrowId cannot be negative");
+  }
+  const split = validateMutualSettlementBps(payerBps);
+  if (!split.valid) {
+    throw new Error(split.error);
+  }
+
+  const contract = new Contract(contractId);
+  return contract.call(
+    "propose_settlement_by",
+    nativeToScVal(escrowId, { type: "u64" }),
+    new Address(caller).toScVal(),
+    nativeToScVal(payerBps, { type: "u32" })
+  );
+}
+
+export function buildAcceptSettlementCall(
+  contractId: string,
+  escrowId: bigint,
+  caller: string
+): xdr.Operation {
+  assertValidContractAndCaller(contractId, caller);
+  if (escrowId < 0n) {
+    throw new Error("escrowId cannot be negative");
+  }
+
+  const contract = new Contract(contractId);
+  return contract.call(
+    "accept_settlement_by",
+    nativeToScVal(escrowId, { type: "u64" }),
+    new Address(caller).toScVal()
+  );
+}
+
+export function extractSignedTxXdr(signed: unknown): string {
+  if (typeof signed === "string" && signed.trim() !== "") {
+    return signed.trim();
+  }
+  if (signed && typeof signed === "object") {
+    const obj = signed as { signedTxXdr?: unknown; error?: unknown };
+    if (obj.error) {
+      const errMsg =
+        obj.error instanceof Error
+          ? obj.error.message
+          : typeof obj.error === "object" && obj.error !== null && "message" in obj.error
+            ? String((obj.error as { message?: unknown }).message)
+            : String(obj.error);
+      throw new Error(`Wallet rejected transaction signing: ${errMsg}`);
+    }
+    if (typeof obj.signedTxXdr === "string" && obj.signedTxXdr.trim() !== "") {
+      return obj.signedTxXdr.trim();
+    }
+  }
+  throw new Error("Freighter did not return a signed transaction");
+}
+
+export function buildStellarExpertTxUrl(
+  txHash: string,
+  networkPassphrase: string
+): string {
+  const network = /Public Global Stellar Network/i.test(networkPassphrase)
+    ? "public"
+    : /Futurenet/i.test(networkPassphrase)
+      ? "futurenet"
+      : "testnet";
+  return `https://stellar.expert/explorer/${network}/tx/${encodeURIComponent(txHash)}`;
+}
